@@ -15,7 +15,9 @@
     --border: light-dark(#d1d5db, #30363d);
     --comment-bg: light-dark(#fffbeb, #2b2410);
     --resolved-bg: light-dark(#f0fdf4, #12261b);
-    --sidebar-w: 360px;
+    /* DR-24: a quarter of the window, so in half a screen the document stays
+     * wider than the comments.  The floor still fits the comment form. */
+    --sidebar-w: clamp(220px, 25vw, 360px);
     --line-hover: light-dark(#f3f4f6, #1c2128);
     --has-comment: light-dark(#fef3c7, #3b2f0c);
     --surface: light-dark(#fff, #161b22);
@@ -716,6 +718,7 @@ body:not(:has(.file-nav .toc-section)) .nav-col-handle {
     background: var(--surface);
     position: sticky;
     top: 0;
+    overflow-wrap: anywhere;
 }
 
 .sidebar-hint { color: var(--text-hint); font-size: .85rem; }

@@ -227,6 +227,41 @@ def _rule(selector):
     )
 
 
+def _length(value, vw):
+    """*value* in px at a *vw* px wide window: ``Npx``, ``Nvw`` or ``clamp()``."""
+    value = value.strip()
+    if value.startswith("clamp("):
+        low, ideal, high = (_length(v, vw) for v in value[6:-1].split(","))
+        return max(low, min(ideal, high))
+    number, unit = re.fullmatch(r"([\d.]+)(px|vw)", value).groups()
+    return float(number) * (vw / 100 if unit == "vw" else 1)
+
+
+class TestCommentsPaneWidth:
+    """DR-24: in half of a 1920px screen the comments pane was 360px wide and
+    the document 312px, so the pane was wider than the text it is about."""
+
+    @pytest.mark.parametrize("window, pane", [
+        (769, 220),    # the narrowest window that is not the phone layout
+        (960, 240),    # half of a 1920px screen
+        (1280, 320),
+        (1440, 360),
+        (1920, 360),   # a full screen keeps the width it had
+    ])
+    def test_the_pane_narrows_with_the_window(self, window, pane):
+        body = _rule(".comment-sidebar")
+        for prop in ("width", "min-width"):
+            value = re.findall(r"(?<![-\w])" + prop + r"\s*:\s*([^;]+);", body)[0]
+            assert value == "var(--sidebar-w)", prop
+        width = re.search(r"--sidebar-w:\s*([^;]+);", ROOT_BODY).group(1)
+        assert _length(width, window) == pane
+
+    def test_a_long_word_wraps_in_the_pane(self):
+        """A path or URL longer than the narrow pane must break, or the pane
+        scrolls sideways."""
+        assert re.search(r"overflow-wrap:\s*anywhere", _rule(".comment-sidebar"))
+
+
 class TestSlideChrome:
     """DR-12: the top bar and the footer line sit in the slide's own padding,
     so they never cover a row and the fit check (DR-10) never counts them."""
