@@ -469,3 +469,111 @@ class TestFilePathNullFallback:
         bodies = {c["body"] for c in results}
         assert "no path" in bodies
         assert "with path" in bodies
+
+
+class TestPlacedByBlock:
+    """DR-26: a comment with a block id is placed as the page places it."""
+
+    V1 = "# Title\n\nfirst paragraph\n\ntarget paragraph,\nsecond line\n"
+
+    def _comment(self, repo, conn, *, line=5, **over):
+        """Write V1, commit it, and comment on *line* through the server's anchor."""
+        from server import _block_anchor_for_new_comment
+
+        doc = repo / "doc.md"
+        doc.write_text(self.V1)
+        _run_git(repo, "add", "doc.md")
+        _run_git(repo, "commit", "-m", "v1")
+        row = dict(
+            file_id=_blob_id(repo, doc), file_path="doc.md", line_start=line,
+            line_end=line, author="a", body="b",
+            anchor_commit=_run_git(repo, "rev-parse", "HEAD"),
+            **_block_anchor_for_new_comment(doc, line),
+        )
+        return doc, create_comment(conn, **{**row, **over})
+
+    def _collect(self, repo, db_path, doc):
+        return collect_comments(
+            file_path=str(doc), repo=str(repo), db_path=str(db_path)
+        )
+
+    def test_a_rewritten_block_detaches_the_comment(self, temp_repo, temp_db):
+        db_path, conn = temp_db
+        doc, row = self._comment(temp_repo, conn)
+        # The second line survives, so blame alone still finds the range's end.
+        doc.write_text("# Title\n\nfirst paragraph\n\nreworded,\nsecond line\n")
+        _run_git(temp_repo, "commit", "-am", "v2")
+        [c] = self._collect(temp_repo, db_path, doc)
+        assert c["status"] == "detached"
+        assert (c["current_line_start"], c["current_line_end"]) == (None, None)
+        assert (c["original_line_start"], c["original_line_end"]) == (5, 5)
+        assert c["anchor_text"] == "target paragraph,\nsecond line"
+
+    def test_a_row_without_a_path_is_placed_by_its_block_too(self, temp_repo, temp_db):
+        db_path, conn = temp_db
+        doc, row = self._comment(temp_repo, conn, file_path=None)
+        doc.write_text("# Title\n\nreworded,\nsecond line\n")
+        _run_git(temp_repo, "commit", "-am", "v2")
+        [c] = self._collect(temp_repo, db_path, doc)
+        assert c["status"] == "detached"
+        assert c["anchor_text"] == "target paragraph,\nsecond line"
+
+    def test_a_moved_block_is_followed_on_a_dirty_tree(self, temp_repo, temp_db):
+        """Blame cannot see an uncommitted move; the block id can."""
+        db_path, conn = temp_db
+        doc, row = self._comment(temp_repo, conn, line=6)
+        doc.write_text("new intro\n\n" + self.V1)
+        [c] = self._collect(temp_repo, db_path, doc)
+        assert c["status"] == "mapped"
+        assert (c["current_line_start"], c["current_line_end"]) == (8, 8)
+
+    def test_an_untouched_file_is_current(self, temp_repo, temp_db):
+        db_path, conn = temp_db
+        doc, row = self._comment(temp_repo, conn)
+        [c] = self._collect(temp_repo, db_path, doc)
+        assert (c["status"], c["current_line_start"]) == ("current", 5)
+
+    def test_a_listing_writes_nothing(self, temp_repo, temp_db):
+        from db import get_comment
+
+        db_path, conn = temp_db
+        doc, row = self._comment(temp_repo, conn)
+        doc.write_text("intro\n\n" + self.V1)
+        _run_git(temp_repo, "commit", "-am", "v2")
+        self._collect(temp_repo, db_path, doc)
+        assert get_comment(conn, row["id"]) == row
+
+    def test_a_deleted_file_still_lists_its_comments(self, temp_repo, temp_db):
+        db_path, conn = temp_db
+        doc, row = self._comment(temp_repo, conn)
+        doc.unlink()
+        [c] = self._collect(temp_repo, db_path, doc)
+        assert c["status"] == "detached"
+        assert c["anchor_text"] == "target paragraph,\nsecond line"
+
+    def test_detached_comments_are_printed_last_with_their_text(
+        self, temp_repo, temp_db
+    ):
+        db_path, conn = temp_db
+        doc, lost = self._comment(temp_repo, conn)
+        _, kept = self._comment_on_first(temp_repo, conn, doc)
+        doc.write_text("# Title\n\nfirst paragraph\n\nreworded\n")
+        _run_git(temp_repo, "commit", "-am", "v2")
+        results = self._collect(temp_repo, db_path, doc)
+        assert [c["id"] for c in results] == [kept["id"], lost["id"]]
+        lines = format_text(results, "doc.md").splitlines()
+        i = lines.index("--- DETACHED (text not in the file) ---")
+        assert lines[i + 1].startswith(f"  #{lost['id']} by a")
+        assert lines[i + 2:i + 5] == [
+            "    | target paragraph,", "    | second line", "    b",
+        ]
+        assert not any("first paragraph" in line for line in lines)
+
+    def _comment_on_first(self, repo, conn, doc):
+        from server import _block_anchor_for_new_comment
+
+        return doc, create_comment(
+            conn, file_id=_blob_id(repo, doc), file_path="doc.md", line_start=3,
+            line_end=3, author="a", body="kept",
+            **_block_anchor_for_new_comment(doc, 3),
+        )

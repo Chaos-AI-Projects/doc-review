@@ -13,6 +13,7 @@ Usage:
         --line-start 1 --line-end 1 --body "Comment text" \
         [--author NAME] [--parent-id ID]
     # --author defaults to "overlord"; pass it to sign as someone else.
+    # A reply to a comment listed as [DETACHED] takes no --line-start/--line-end.
 
 Talks to the HTTP API (GET/POST /api/comments), not the DB directly.
 """
@@ -70,20 +71,23 @@ def cmd_list(args: argparse.Namespace) -> None:
             print(f"No comments for {args.path}")
             return
         for c in comments:
-            loc = f"L{c['line_start']}"
-            if c["line_end"] != c["line_start"]:
-                loc += f"-{c['line_end']}"
-            # Beside the location, because that is what it qualifies: the
-            # server could not place this comment against the file as it is
-            # now, so the line above is a stale guess (#468).  Without the
-            # tag an adrift comment reads exactly like a placed one here,
-            # while --json has carried the flag since #495 — and this is the
-            # surface agents read through.
-            detached = " [DETACHED]" if c.get("detached") else ""
+            # A detached comment is on no line: its text is gone from the file
+            # (DR-26).  So the text itself is printed below, in place of a
+            # line an agent could look up.
+            detached = c.get("detached")
+            if detached:
+                loc = "[DETACHED]"
+            else:
+                loc = f"L{c['line_start']}"
+                if c["line_end"] != c["line_start"]:
+                    loc += f"-{c['line_end']}"
             resolved = " [RESOLVED]" if c.get("resolved") else ""
             reply = " (reply)" if c.get("parent_id") else ""
-            print(f"#{c['id']} {c['author']} {loc}{detached}{resolved}{reply}  "
+            print(f"#{c['id']} {c['author']} {loc}{resolved}{reply}  "
                   f"{c['created_at'][:16]}")
+            if detached and c.get("anchor_text"):
+                for line in c["anchor_text"].split("\n"):
+                    print(f"  | {line}")
             # The span the reviewer selected (DR-7). Without it an agent
             # reading this surface sees only the block's line range.
             if c.get("quote"):
@@ -144,8 +148,10 @@ def main() -> None:
     pp = sub.add_parser("post", help="Post a comment")
     pp.add_argument("--path", required=True, help="Relative file path")
     pp.add_argument("--file-id", required=True, help="File ID")
-    pp.add_argument("--line-start", type=int, required=True)
-    pp.add_argument("--line-end", type=int, required=True)
+    pp.add_argument("--line-start", type=int,
+                    help="Required, except on a reply to a detached comment")
+    pp.add_argument("--line-end", type=int,
+                    help="Required, except on a reply to a detached comment")
     pp.add_argument("--body", required=True, help="Comment body")
     pp.add_argument(
         "--author", default=DEFAULT_AUTHOR,

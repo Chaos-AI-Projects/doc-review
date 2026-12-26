@@ -835,7 +835,7 @@ class TestCommentsSurviveFileEdit:
     def test_comment_still_visible_after_file_edit(self, client, source_dir):
         """Create a comment via POST /comment, edit the file on disk (changing its
         content-derived file_id), GET /view again — the comment must still appear
-        in comments-data."""
+        in the detached section, its heading having been reworded."""
         import json
         import re
 
@@ -866,12 +866,11 @@ class TestCommentsSurviveFileEdit:
         resp = client.get("/view?path=test.md")
         assert resp.status_code == 200
 
-        comments_data_match = re.search(
-            r'id="comments-data"[^>]*>(.*?)</script>', resp.text, re.DOTALL
+        detached_match = re.search(
+            r'id="detached-data"[^>]*>(.*?)</script>', resp.text, re.DOTALL
         )
-        assert comments_data_match, "Expected comments-data script tag"
-        comments_data = json.loads(comments_data_match.group(1))
-        all_bodies = [c["body"] for cs in comments_data.values() for c in cs]
+        assert detached_match, "Expected detached-data script tag"
+        all_bodies = [c["body"] for c in json.loads(detached_match.group(1))]
         assert "Survives edits" in all_bodies, \
             "Comment must survive a file edit (path-based lookup)"
 
@@ -1595,8 +1594,8 @@ class TestAnchorMigration:
     def test_range_deleted_clamps_but_stays_visible(
         self, git_client, git_source_dir
     ):
-        """Deleting the commented range clamps anchors to the current file
-        length; the comment remains visible."""
+        """Deleting the commented range clamps the stored anchor to the current
+        file length; the comment remains visible, as a detached one (DR-26)."""
         _post_comment(git_client, git_source_dir, 7, 7, "on para three")
         md = Path(git_source_dir) / "doc.md"
         md.write_text("# Title\n\npara one\n\npara two\n")  # 5 lines, para three gone
@@ -1606,9 +1605,8 @@ class TestAnchorMigration:
         resp = git_client.get("/view?path=doc.md")
         assert resp.status_code == 200
 
-        data = _comments_data(resp.text)
-        all_bodies = [c["body"] for cs in data.values() for c in cs]
-        assert "on para three" in all_bodies, "clamped comment must stay visible"
+        listed = git_client.get("/api/source?path=doc.md").json()["detached_comments"]
+        assert [c["body"] for c in listed] == ["on para three"]
 
         row = _db_comment(git_source_dir, "on para three")
         assert row["line_start"] == 5
@@ -1664,13 +1662,6 @@ class TestReplyLabel:
     block with parent_id set, the later comment should render with a 'reply'
     label/tag. This is purely a display change — no schema or data changes.
     """
-
-    def test_app_js_renders_reply_badge_for_parent_id(self, client):
-        """app.js must contain logic to render a reply badge when parent_id is set."""
-        resp = client.get("/static/app.js")
-        assert resp.status_code == 200
-        assert "reply-badge" in resp.text, \
-            "app.js must render a reply-badge element for comments with parent_id"
 
     def test_css_contains_reply_badge_style(self, client):
         """style.css must style the reply-badge element."""
@@ -2310,7 +2301,8 @@ class TestApiSource:
     def test_payload_shape(self, client):
         data = _api_source(client).json()
         assert set(data) == {
-            "path", "file_id", "source", "toc", "comments_by_block"
+            "path", "file_id", "source", "toc", "comments_by_block",
+            "detached_comments",
         }
         assert data["path"] == "test.md"
         assert isinstance(data["file_id"], str) and data["file_id"]
@@ -2421,7 +2413,8 @@ class TestApiSource:
         assert "blocks" in payload, "builder must also supply server-side blocks"
         expected = {
             k: v for k, v in payload.items()
-            if k in {"path", "file_id", "source", "toc", "comments_by_block"}
+            if k in {"path", "file_id", "source", "toc", "comments_by_block",
+                     "detached_comments"}
         }
         # JSON round-trip normalises int block keys to strings.
         assert _api_source(client).json() == json.loads(json.dumps(expected))
@@ -4418,7 +4411,8 @@ def anchored(tmp_path):
 
 
 def _payload_comments(payload):
-    return [c for group in payload["comments_by_block"].values() for c in group]
+    attached = [c for group in payload["comments_by_block"].values() for c in group]
+    return attached + payload["detached_comments"]
 
 
 def _group_of(payload, comment_id):
@@ -4506,15 +4500,25 @@ class TestBlockIdResolution:
         assert comment is not None, "a comment must never be dropped from the view"
         assert comment["detached"] is True
 
-    def test_detached_comment_lands_on_a_real_block(self, anchored):
-        """A group key that is not a block start_line renders nowhere (#465)."""
+    def test_a_detached_comment_is_on_no_block(self, anchored):
+        """DR-26: the block now at its line is not what the comment was about."""
         from server import build_view_payload
 
-        _post_json_comment(anchored["client"], line_start=5)
-        anchored["doc"].write_text("only one paragraph now\n")
+        created = _post_json_comment(anchored["client"], line_start=5)
+        anchored["doc"].write_text("# Title\n\nfirst paragraph\n\nnew text\n")
         payload = build_view_payload("doc.md")
-        starts = {b["start_line"] for b in payload["blocks"]}
-        assert set(payload["comments_by_block"]) <= starts
+        assert payload["comments_by_block"] == {}
+        [comment] = payload["detached_comments"]
+        assert comment["id"] == created["id"]
+        assert comment["anchor_text"] == "target paragraph"
+
+    def test_an_attached_comment_is_not_listed_as_detached(self, anchored):
+        from server import build_view_payload
+
+        created = _post_json_comment(anchored["client"], line_start=5)
+        payload = build_view_payload("doc.md")
+        assert payload["detached_comments"] == []
+        assert _group_of(payload, created["id"]) == 5
 
     def test_duplicate_blocks_keep_their_own_comments(self, anchored):
         from server import build_view_payload
@@ -4553,89 +4557,58 @@ class TestBlockIdResolution:
         assert (comment["line_start"], comment["line_end"]) == (3, 3)
         assert comment["line_end"] <= len(payload["source"].splitlines())
 
-    def test_a_detached_comment_never_names_a_line_the_file_lost(self, anchored):
-        """A stale line outlives the file that was long enough for it (#468).
-
-        Nothing in the unmatched branch touches the stored line, so a
-        truncation leaves the comment reported at ``L7`` of a 3-line file and
-        ``app.js`` renders that verbatim — a line the reader cannot scroll to.
-        ``detached`` already says the anchor is lost; the line beside it should
-        still name text the file actually has.
-
-        Asserted on the last line exactly rather than as ``<= total``: a bound
-        would also be satisfied by clamping everything to line 1, which loses
-        the only signal left about where the comment used to sit.
-        """
-        from server import build_view_payload
-
-        created = _post_json_comment(anchored["client"], line_start=7, line_end=7)
-        anchored["doc"].write_text("# Title\n\nonly paragraph\n")  # 3 lines
-        payload = build_view_payload("doc.md")
-        source = payload["source"].splitlines()
-        comment = _find(payload, created["id"])
-        assert comment["detached"] is True, "the commented text is gone"
-        assert (comment["line_start"], comment["line_end"]) == (3, 3), (
-            f"reported L{comment['line_start']}-{comment['line_end']} of a "
-            f"{len(source)}-line file"
-        )
-        assert source[comment["line_start"] - 1] == "only paragraph", (
-            "the reported line must name a line the file has"
-        )
-        api = [
-            c
-            for c in anchored["client"].get("/api/comments?path=doc.md").json()
-            if c["id"] == created["id"]
-        ][0]
-        assert (api["line_start"], api["line_end"]) == (3, 3), (
-            "the surface agents read through must be clamped too (#495)"
-        )
-
-    def test_a_stale_range_is_clamped_even_when_its_start_still_lands(self, anchored):
-        """The other half of the unmatched branch (#468).
-
-        Here the stored line still falls inside some block, so the comment is
-        placed by line rather than flagged past the end — but its *end* was
-        written against a longer file and is passed through just as untouched.
-        """
+    def test_a_detached_comment_names_no_line(self, anchored):
+        """DR-26: any line would be a line of some other text."""
         from server import build_view_payload
 
         created = _post_json_comment(anchored["client"], line_start=5, line_end=7)
-        # 5 lines, and the text at L5 is replaced, so the stored block_id no
-        # longer matches: the comment resolves through the unmatched branch.
         anchored["doc"].write_text("# Title\n\nfirst paragraph\n\nreplaced text\n")
-        payload = build_view_payload("doc.md")
-        source = payload["source"].splitlines()
-        comment = _find(payload, created["id"])
-        assert comment["detached"] is True, "the block it was written about is gone"
-        assert (comment["line_start"], comment["line_end"]) == (5, 5), (
-            f"reported L{comment['line_start']}-{comment['line_end']} of a "
-            f"{len(source)}-line file"
-        )
+        [api] = anchored["client"].get("/api/comments?path=doc.md").json()
+        for comment in (_find(build_view_payload("doc.md"), created["id"]), api):
+            assert comment["detached"] is True
+            assert (comment["line_start"], comment["line_end"]) == (None, None)
 
-    def test_a_clamped_range_keeps_the_end_of_it_that_the_file_still_has(
-        self, anchored
-    ):
-        """Only the end runs past the file, so only the end may move (#468).
+    def test_the_stored_line_of_a_detached_comment_is_kept(self, anchored):
+        """The line is withheld from readers, not erased from the row."""
+        from db import get_comment, get_connection
 
-        The two tests above both use ranges whose start and end clamp to the
-        same line, so neither can tell ``line_start`` apart from ``line_end``:
-        sourcing the start from the end passes them both.  Collapsing the start
-        onto the file's last line is the mirror of collapsing it onto line 1 —
-        it discards where the comment began, which the file still has.
+        created = _post_json_comment(anchored["client"], line_start=5, line_end=7)
+        anchored["doc"].write_text("# Title\n")
+        anchored["client"].get("/api/comments?path=doc.md")
+        conn = get_connection(anchored["db"])
+        row = get_comment(conn, created["id"])
+        conn.close()
+        assert (row["line_start"], row["line_end"]) == (5, 7)
+
+    def test_a_row_given_its_block_id_on_read_learns_its_offset(self, anchored):
+        """L4 is the second line of the block that starts on L3."""
+        from db import get_comment, get_connection
+
+        anchored["doc"].write_text("# Title\n\none\ntwo\nthree\n")
+        row = _insert_row(anchored, body="old row", block_id=None, line=4)
+        anchored["client"].get("/api/comments?path=doc.md")
+        conn = get_connection(anchored["db"])
+        stored = get_comment(conn, row["id"])
+        conn.close()
+        assert stored["block_offset"] == 1
+
+    def test_a_row_without_a_block_id_never_names_a_line_the_file_lost(self, anchored):
+        """A stale line outlives the file that was long enough for it (#468).
+
+        The line is all such a row has, so it is clamped to the last line.
+        Asserted exactly: a bound would also pass if everything went to line 1.
         """
         from server import build_view_payload
 
-        created = _post_json_comment(anchored["client"], line_start=1, line_end=99)
-        # L1's text changes too, so the stored block_id matches nothing and the
-        # comment resolves through the unmatched branch — but L1 still exists.
-        anchored["doc"].write_text("# New Title\n\nonly paragraph\n")  # 3 lines
+        row = _insert_row(anchored, body="old row", block_id=None, line=7)
+        anchored["doc"].write_text("# Title\n\nonly paragraph\n")  # 3 lines
         payload = build_view_payload("doc.md")
-        comment = _find(payload, created["id"])
-        assert comment["detached"] is True
-        assert (comment["line_start"], comment["line_end"]) == (1, 3), (
-            f"reported L{comment['line_start']}-{comment['line_end']}; the start "
-            "is a line the file still has and must survive the clamp"
-        )
+        [api] = anchored["client"].get("/api/comments?path=doc.md").json()
+        for comment in (_find(payload, row["id"]), api):
+            assert (comment["line_start"], comment["line_end"]) == (3, 3)
+            assert comment["detached"] is False
+
+
 
     def test_a_legacy_row_is_clamped_even_though_it_is_not_detached(self, anchored):
         """The unmatched branch also serves rows that carry no ``block_id``.
@@ -4670,19 +4643,12 @@ class TestBlockIdResolution:
         )
 
     def test_an_emptied_file_still_reports_a_first_line(self, anchored):
-        """``total_lines`` is 0, and a line number below 1 is not a line.
-
-        An emptied file still renders one block, so the comment is placed
-        rather than dropped; clamping without the ``max(1, ...)`` floor would
-        report ``L0``, which is the same defect in the other direction.
-        """
+        """``total_lines`` is 0, and a line number below 1 is not a line."""
         from server import build_view_payload
 
-        created = _post_json_comment(anchored["client"], line_start=5, line_end=7)
+        row = _insert_row(anchored, body="old row", block_id=None, line=5)
         anchored["doc"].write_text("")
-        payload = build_view_payload("doc.md")
-        comment = _find(payload, created["id"])
-        assert comment["detached"] is True
+        comment = _find(build_view_payload("doc.md"), row["id"])
         assert (comment["line_start"], comment["line_end"]) == (1, 1), (
             f"reported L{comment['line_start']}-{comment['line_end']} of an empty file"
         )
@@ -4887,7 +4853,8 @@ class TestLegacyRowsAndBackfill:
         payload = build_view_payload("doc.md")
         comment = _find(payload, row["id"])
         assert comment is not None
-        assert comment["detached"] is True
+        assert comment["detached"] is False, "it lost no text; it never named any"
+        assert _group_of(payload, row["id"]) == 7
 
         conn = get_connection(anchored["db"])
         assert get_comment(conn, row["id"])["block_id"] is None
@@ -6143,10 +6110,9 @@ class TestCrossBlockOrCrossFileExplicitParent:
         Every other test in this class is answerable by one guard, so the two
         can be swapped with the suite still green -- the only request that can
         tell them apart is one both would refuse.  The parent here is written on
-        ``other.md``, whose text appears nowhere in ``doc.md``, at a line that
-        falls in ``doc.md``'s *first* paragraph while the reply is on its
-        second: the file check refuses it for the file, and the block check
-        would refuse it for the block.
+        a paragraph of ``other.md`` whose text is also ``doc.md``'s *first*
+        paragraph, while the reply is on its second: the file check refuses it
+        for the file, and the block check would refuse it for the block.
 
         Holding the file answer is worth a test because the two messages are not
         equally useful.  "Another file" is the larger fact, and the only one of
@@ -6162,19 +6128,14 @@ class TestCrossBlockOrCrossFileExplicitParent:
         leave this green on a fixture that stored no parent at all.
 
         The fixture assumption is asserted through ``_rendered_block_of()``,
-        which is what the block guard consults, and not on the stored ids.  The
-        two are different questions and the stored one is not this test's:
-        placement falls back to the parent's *line* when its text is absent
-        here, so a parent whose stored id differs can still be placed on the
-        reply's own block, leaving the block guard silent and this test green
-        on the file guard alone -- measured, by moving the parent's create to
-        ``line_start=5``, which leaves a stored-id assertion passing while the
-        suite goes green under the swap.
+        which is what the block guard consults, and not on the stored ids: a
+        parent whose text is absent here is on no block, which leaves the block
+        guard silent and this test green on the file guard alone.
         """
         from server import _rendered_block_of
 
         other = anchored["dir"] / "other.md"
-        other.write_text("# Elsewhere\n\nan entirely different paragraph\n\ntail\n")
+        other.write_text("# Elsewhere\n\nfirst paragraph\n\ntail\n")
         parent = _post_json_comment(
             anchored["client"], path="other.md", line_start=3, body="on other"
         )
@@ -6502,267 +6463,103 @@ class TestCrossBlockOrCrossFileExplicitParent:
             f"bare status check while meaning something else; got {resp.json()!r}"
         )
 
-    def test_a_reply_to_a_detached_parent_is_still_created(self, anchored):
-        """A stored ``block_id`` the document no longer holds is not "another block".
+    def test_a_reply_to_a_detached_parent_takes_its_anchor(self, anchored):
+        """DR-26: the reply is about the same lost text, whatever its line says.
 
-        The guard compares block identity, but the read path does not thread by
-        the *stored* id: a row whose block is gone is re-placed by line, which
-        is what #468/#496/#497 made first-class.  The two disagree exactly when
-        the parent has detached — somebody edited the paragraph it sits on —
-        and there the stored ids differ while the rendered placement does not.
-
-        So this reply is not the mistake the guard exists to catch: it comes
-        back a *reply*, indented under the comment it answers, in the block the
-        reader can see them both on.  Asserted through the render, not just the
-        201, because the render is the claim — a 422 here would refuse a create
-        that works, and its message would name "another block" while pointing
-        at the block the parent is displayed on.  `comments_cli post
-        --parent-id` posts over this route against a listing that tags such a
-        comment `[DETACHED]` (#497), so it is an everyday request.
+        Posted here on the block that replaced the parent's, and on another one.
+        Both have to join the parent's thread in the detached section.
         """
         import server
 
-        root = _post_json_comment(anchored["client"], line_start=5, body="a real root")
+        client = anchored["client"]
+        root = _post_json_comment(client, line_start=5, line_end=7, body="a real root")
         anchored["doc"].write_text(
             "# Title\n\nfirst paragraph\n\ntarget paragraph, revised\n\nlast paragraph\n"
         )
-
-        resp = self._post(anchored["client"], root["id"])
-        assert resp.status_code == 201, (
-            "the parent's text is gone, so its stored block_id names no block and "
-            "cannot name a *different* one; the reply threads onto it where it is "
-            f"rendered; got {resp.status_code} {resp.text}"
-        )
-        assert resp.json()["parent_id"] == root["id"], (
-            "the explicit parent must survive — derivation would answer None, the "
-            "detached root not being the latest comment of the reply's new block"
-        )
-
-        payload = server.build_view_payload("doc.md")
-        reply = _find(payload, resp.json()["id"])
-        assert _group_of(payload, root["id"]) == _group_of(payload, reply["id"]), (
-            "fixture assumption: the detached root is re-placed onto the block "
-            "the reply was written on, or this test is not about threading"
-        )
-        assert reply["depth"] == 1, (
-            "the create that would have been refused produces a properly nested "
-            f"reply, which is exactly what the caller asked for; got depth "
-            f"{reply['depth']}"
-        )
-
-    def test_a_detached_parent_shown_on_another_block_is_rejected(self, anchored):
-        """The other half of detachment: re-placed *elsewhere* is still elsewhere.
-
-        ``test_a_reply_to_a_detached_parent_is_still_created`` above pins the
-        case where the fallback lands on the reply's own block.  It is only
-        half the space.  A detached row is not unplaced — the read path groups
-        it under the block its line falls in and flags it ``detached``
-        (#468/#496/#497) — so when that group is *another* block, a reply
-        naming it is the very create this guard exists to refuse: it comes back
-        at ``depth 0`` in a different group, which is not a reply.
-
-        Treating "no matching block" as "no opinion" accepts it, because the
-        matcher stops one step short of the placement the reader is shown.  The
-        two halves have to be decided by where the parent is *displayed*, which
-        is the only rule that answers both the same way the view does.
-        """
-        import server
-
-        root = _post_json_comment(
-            anchored["client"], line_start=3, body="on the first paragraph"
-        )
-        # Edit the paragraph the root sits on: its stored block_id now names no
-        # block, while its line still lands on the block that replaced it.
-        anchored["doc"].write_text(
-            "# Title\n\nfirst paragraph, revised\n\ntarget paragraph\n\nlast paragraph\n"
-        )
+        replies = []
+        for line in (5, 3):
+            resp = self._post(client, root["id"], line_start=line)
+            assert resp.status_code == 201, resp.text
+            replies.append(resp.json())
+        for reply in replies:
+            for column in ("line_start", "line_end", "anchor_commit", "block_id",
+                           "block_offset", "block_context", "anchor_text"):
+                assert reply[column] == root[column], column
+            assert reply["parent_id"] == root["id"]
 
         payload = server.build_view_payload("doc.md")
-        assert _find(payload, root["id"])["detached"] is True, (
-            "fixture assumption: the root must have lost its text, or this test "
-            "is not about a detached parent"
-        )
-        assert _group_of(payload, root["id"]) == 3, (
-            "fixture assumption: the detached root is still shown, grouped on the "
-            "block at its line (L3) — which is not the block the reply is on (L5)"
-        )
+        assert payload["comments_by_block"] == {}
+        assert [(c["id"], c["depth"]) for c in payload["detached_comments"]] == [
+            (root["id"], 0), (replies[0]["id"], 1), (replies[1]["id"], 1),
+        ]
 
-        resp = self._post(anchored["client"], root["id"])
-        assert resp.status_code == 422, (
-            "the parent is displayed on the L3 block and this reply is written on "
-            "the L5 one, so the reply would come back a root at depth 0 in another "
-            "group — the 201-that-is-not-a-reply this guard exists to refuse; got "
-            f"{resp.status_code} {resp.json() if resp.status_code == 201 else resp.text}"
-        )
-        assert str(root["id"]) in str(resp.json().get("detail", "")), (
-            f"the message must name the id the caller sent; got {resp.json()!r}"
-        )
+    def test_a_reply_to_a_detached_parent_needs_no_line(self, anchored):
+        """The listing gives a detached comment no line, so none can be sent."""
+        client = anchored["client"]
+        root = _post_json_comment(client, line_start=5, body="a real root")
+        anchored["doc"].write_text("# Title\n")
+        resp = client.post("/api/comments", json={
+            "file_id": "fid", "path": "doc.md", "body": "r", "parent_id": root["id"],
+        })
+        assert resp.status_code == 201, resp.text
+        assert resp.json()["anchor_text"] == "target paragraph"
 
-    def test_a_detached_parent_on_no_block_is_placed_by_the_block_above(self, anchored):
-        """A line in no block still has a group, and the resolver has to use it.
+        resp = client.post("/comment", data={
+            "file_id": "fid", "path": "doc.md", "body": "from the form",
+            "parent_id": str(root["id"]),
+        }, follow_redirects=False)
+        assert resp.status_code == 303, resp.text
+        assert resp.headers["location"] == "/view?path=doc.md#detached-comments"
+        listed = client.get("/api/comments?path=doc.md").json()
+        assert [c["detached"] for c in listed] == [True] * 3
+        assert [c["parent_id"] for c in listed] == [None, root["id"], root["id"]]
 
-        ``test_a_detached_parent_shown_on_another_block_is_rejected`` lands the
-        parent's line *inside* a replacement block, as every other detached test
-        here does.  The branch below that one -- the parent's line falling
-        between blocks, grouped under the last block start at or above it -- is
-        the placement #497 made first-class, and it is what the view shows for a
-        comment whose paragraph was deleted outright rather than rewritten.
+    @pytest.mark.parametrize("lines", [{}, {"line_start": 5}, {"line_end": 5}])
+    def test_any_other_comment_needs_its_lines(self, anchored, lines):
+        """An attached parent does not excuse a missing line, nor does none."""
+        client = anchored["client"]
+        root = _post_json_comment(client, line_start=5, body="a real root")
+        for parent in ({}, {"parent_id": root["id"]}):
+            form = {"file_id": "fid", "path": "doc.md", "body": "r", **lines, **parent}
+            for resp in (
+                client.post("/api/comments", json=form),
+                client.post("/comment", data=form, follow_redirects=False),
+            ):
+                assert resp.status_code == 422, resp.text
+                assert "line_start and line_end are required" in resp.json()["detail"]
+        assert len(client.get("/api/comments?path=doc.md").json()) == 1
 
-        Answering "no placement" there would read as "no opinion" and accept
-        this reply, which then renders at ``depth 0`` in a group the reader will
-        not find the parent in.  So the fallback is not a tidy-up: it decides a
-        create.
-        """
-        import server
+    def test_a_reply_to_an_attached_parent_keeps_its_own_anchor(self, anchored):
+        """Only a detached parent lends its anchor."""
+        client = anchored["client"]
+        root = _post_json_comment(client, line_start=5, line_end=7, body="a real root")
+        resp = self._post(client, root["id"])
+        assert resp.status_code == 201, resp.text
+        assert resp.json()["line_end"] == 5
 
-        root = _post_json_comment(
-            anchored["client"], line_start=3, body="on the first paragraph"
-        )
-        # Delete the paragraph the root sits on without replacing it: L3 is now
-        # one of the blank lines between the heading and the tail.
-        anchored["doc"].write_text("# Title\n\n\n\n\nlast paragraph\n")
 
-        payload = server.build_view_payload("doc.md")
-        assert _find(payload, root["id"])["detached"] is True, (
-            "fixture assumption: the root's text is gone, so its stored block_id "
-            "names no block and the line fallback is what places it"
-        )
-        assert _group_of(payload, root["id"]) == 1, (
-            "fixture assumption: L3 is in no block now, so the view groups the "
-            "root under the heading above it -- not the L6 block the reply is on"
-        )
 
-        resp = self._post(anchored["client"], root["id"], line_start=6)
-        assert resp.status_code == 422, (
-            "the reader is shown the parent under the L1 heading while this reply "
-            "is written on the L6 block, so it would come back a root in another "
-            "group -- the guard must place a between-blocks parent the way the "
-            f"view does; got {resp.status_code} "
-            f"{resp.json() if resp.status_code == 201 else resp.text}"
-        )
-        assert str(root["id"]) in str(resp.json().get("detail", "")), (
-            f"the message must name the id the caller sent; got {resp.json()!r}"
-        )
-
-    def test_a_between_blocks_parent_takes_the_last_block_above_not_the_first(
+    def test_a_between_blocks_row_takes_the_last_block_above_not_the_first(
         self, anchored
     ):
-        """"The block above" has to mean the nearest one, and nothing pinned that.
-
-        ``test_a_detached_parent_on_no_block_is_placed_by_the_block_above``
-        above pins that the fallback exists and looks *upward*, but not how far
-        up it stops: its fixture leaves only two candidate blocks and the right
-        answer happens to be the first of them, so "last block at or above" and
-        "first block in the file" are the same number there.  They are the same
-        number in every other test too -- returning ``blocks[0]["start_line"]``
-        unconditionally from ``_nearest_block_start()`` leaves the whole suite
-        green, and that mutant is not equivalent.
-
-        It decides a create.  Here the parent's line falls below the third
-        block, and the reply is written on the first: grouped where the view
-        actually puts it the two are on different blocks and the reply is the
-        201-that-is-not-a-reply this guard refuses, while grouped under the
-        first block they collide and it is accepted.  The helper is shared with
-        the read path (``_resolve_comment_blocks()``), so the same distance
-        question decides where the reader is shown the parent -- which is why
-        this asserts the group and the status, not just the status.
-        """
+        """L6 is blank, with three blocks above it, and the row has no block_id."""
         import server
 
-        root = _post_json_comment(
-            anchored["client"], line_start=7, body="on the last paragraph"
-        )
-        # Delete the paragraph the root sits on without replacing it, keeping
-        # the line: L7 is now blank, with three blocks (L1, L3, L5) above it.
-        anchored["doc"].write_text("# Title\n\nfirst paragraph\n\ntarget paragraph\n\n\n")
-
+        row = _insert_row(anchored, body="between blocks", block_id=None, line=6)
         payload = server.build_view_payload("doc.md")
-        assert _find(payload, root["id"])["detached"] is True, (
-            "fixture assumption: the root's text is gone, so its stored block_id "
-            "names no block and the line fallback is what places it"
-        )
-        assert _group_of(payload, root["id"]) == 5, (
-            "the reader is shown a between-blocks comment under the block "
-            "immediately above it (L5), not under the first block in the file "
-            "(L1) -- a comment about the end of a document must not surface at "
-            "the top of it"
-        )
+        assert _group_of(payload, row["id"]) == 5
+        assert _find(payload, row["id"])["detached"] is False
 
-        resp = self._post(anchored["client"], root["id"], line_start=1)
-        assert resp.status_code == 422, (
-            "the parent is displayed under the L5 block and this reply is "
-            "written on the L1 heading, so it would come back a root in another "
-            "group; accepting it means the guard measured the distance to the "
-            f"parent as zero when the view did not; got {resp.status_code} "
-            f"{resp.json() if resp.status_code == 201 else resp.text}"
-        )
-        assert str(root["id"]) in str(resp.json().get("detail", "")), (
-            f"the message must name the id the caller sent; got {resp.json()!r}"
-        )
-
-    def test_a_parent_above_every_block_takes_the_first_block_not_the_last(
+    def test_a_row_above_every_block_takes_the_first_block_not_the_last(
         self, anchored
     ):
-        """The "(first block if none)" clause decides a create too, and nothing pinned it.
-
-        ``test_a_between_blocks_parent_takes_the_last_block_above_not_the_first``
-        pins the *loop* in ``_nearest_block_start()`` -- how far up it stops.
-        This pins its *initializer*, the answer for a line with no block above
-        it at all.  Mutating that to ``blocks[-1]["start_line"]`` leaves the
-        whole suite green, and it is not equivalent: it is the bug the test
-        above refuses, reached from the other end of the document.
-
-        No other fixture in the suite can tell the two apart, because every
-        other one starts a block on L1 -- most open with a heading, the rest
-        with body text or marp front matter.  With the first block on the first
-        line no comment can sit above it, so the loop overwrites the
-        initializer on its first pass and the initial value never reaches a
-        caller.  The document below is what separates them: it opens with
-        blank lines, so its first block starts at L3 and a comment on L1 is
-        answered by the initializer alone.
-
-        It decides a create for the same reason the loop does: the parent's
-        placement is what the reader is shown, and a reply written on a
-        different block comes back a root at ``depth 0`` in a group the reader
-        will not find the parent in.  Here production groups the parent under
-        the first block and refuses the reply written on the last one, while
-        the mutant groups it under the last block -- a comment about the top of
-        a document surfacing at the bottom of it -- and accepts.
-        """
+        """L1 is blank here, so no block is at or above it."""
         import server
 
-        root = _post_json_comment(
-            anchored["client"], line_start=1, body="on the heading"
-        )
-        # Retitle the heading (so the stored block_id matches nothing) and push
-        # the document down: L1 is now blank, with every block *below* it.
-        anchored["doc"].write_text(
-            "\n\n# Retitled\n\nfirst paragraph\n\nlast paragraph\n"
-        )
-
+        anchored["doc"].write_text("\n\n# Title\n\nfirst paragraph\n")
+        row = _insert_row(anchored, body="above it all", block_id=None, line=1)
         payload = server.build_view_payload("doc.md")
-        assert _find(payload, root["id"])["detached"] is True, (
-            "fixture assumption: the heading was retitled, so the root's stored "
-            "block_id names no block and the line fallback is what places it"
-        )
-        assert _group_of(payload, root["id"]) == 3, (
-            "the reader is shown a comment that sits above every block under the "
-            "*first* block (L3), not the last one (L7) -- a comment about the top "
-            "of a document must not surface at the bottom of it"
-        )
-
-        resp = self._post(anchored["client"], root["id"], line_start=7)
-        assert resp.status_code == 422, (
-            "the parent is displayed under the L3 block and this reply is written "
-            "on the L7 one, so it would come back a root in another group; "
-            "accepting it means the guard placed a parent above every block at "
-            f"the end of the file when the view placed it at the start; got "
-            f"{resp.status_code} "
-            f"{resp.json() if resp.status_code == 201 else resp.text}"
-        )
-        assert str(root["id"]) in str(resp.json().get("detail", "")), (
-            f"the message must name the id the caller sent; got {resp.json()!r}"
-        )
+        assert _group_of(payload, row["id"]) == 3
 
     def test_the_parent_is_resolved_by_digest_not_by_stored_id(self, anchored):
         """Renumbering is not detachment, and the guard must not read it as one.
@@ -6841,9 +6638,8 @@ class TestCrossBlockOrCrossFileExplicitParent:
 
         resp = self._post(anchored["client"], root["id"])
         assert resp.status_code == 201, (
-            "the parent is displayed on this file's L5 block, which is the block "
-            "the reply is written on; the copy of its old text in sibling.md is "
-            f"another document and not an answer about this one; got "
+            "the parent is detached in this file; the copy of its old text in "
+            f"sibling.md is not an answer about this one; got "
             f"{resp.status_code} {resp.text}"
         )
         payload = server.build_view_payload("doc.md")
@@ -7037,15 +6833,6 @@ class TestThreadRendering:
         second = shape()
         assert second == first
         assert stored_parents() == parents_before
-
-    def test_app_js_nests_replies_by_depth(self, anchored):
-        """The card class must follow the resolved thread, not raw parent_id.
-
-        A reply whose root is not on this file renders at depth 0; keying the
-        indent on ``parent_id`` would indent it under nothing.
-        """
-        js = anchored["client"].get("/static/app.js").text
-        assert "c.depth" in js, "app.js must read the depth the server resolved"
 
     def test_css_indents_a_nested_reply(self, anchored):
         css = anchored["client"].get("/static/style.css").text
@@ -8746,11 +8533,11 @@ class TestReadSurfacesAgree:
         same code; only an assertion makes them hand it the same file.
 
         The comment goes on the last paragraph and that paragraph is deleted, so
-        the clamp lands on the final line and the placed line *is* the file
-        length — a total that is too small or too large both show up here.
+        the clamp lands on the final line and the stored line *is* the file
+        length — a total that is too small or too large both show up here.  The
+        response names no line, the comment being detached (DR-26).
         """
         from db import get_comment, get_connection
-        from server import build_view_payload
 
         created = _post_json_comment(git_client, line_start=7, body="on para three")
 
@@ -8760,14 +8547,7 @@ class TestReadSurfacesAgree:
         _git(git_source_dir, "commit", "-qm", "delete para three")
 
         source = remaining.splitlines()
-        api = self._api(git_client, created["id"])
-        assert api["line_start"] == len(source), (
-            f"placed at L{api['line_start']} of a {len(source)}-line file — "
-            "the clamp did not measure the file the endpoint read"
-        )
-        assert source[api["line_start"] - 1] == "para two", (
-            "the clamp must land on the last line still on disk"
-        )
+        assert self._api(git_client, created["id"])["detached"] is True
 
         conn = get_connection(Path(git_source_dir) / "test_comments.db")
         row = dict(get_comment(conn, created["id"]))
@@ -8776,9 +8556,6 @@ class TestReadSurfacesAgree:
             "the GET persisted this anchor, so a mismeasured clamp poisons the "
             "row for every later reader — /view included"
         )
-
-        view_line = _placed(build_view_payload("doc.md"), created["id"])["line_start"]
-        assert view_line == api["line_start"]
 
     def test_the_listing_is_ordered_by_where_the_comments_now_are(
         self, git_client, git_source_dir
@@ -9867,3 +9644,84 @@ class TestAnchorTextOnCreate:
         assert stored["block_id"]
         assert stored["anchor_text"] == self.PARAGRAPH
         assert comment["anchor_text"] == self.PARAGRAPH
+
+
+class TestDetachedSection:
+    """DR-26: detached comments are drawn above the document, not in it."""
+
+    @pytest.fixture
+    def detached(self, anchored):
+        _post_json_comment(anchored["client"], line_start=5, body="about the target")
+        _post_json_comment(anchored["client"], line_start=3, body="about the first")
+        anchored["doc"].write_text("# Title\n\nfirst paragraph\n\nnew text\n")
+        return anchored["client"]
+
+    def _json(self, html, element_id):
+        return json.loads(re.search(
+            rf'id="{element_id}"[^>]*>(.*?)</script>', html, re.DOTALL
+        ).group(1))
+
+    def test_first_render_carries_the_section_and_marks_no_block(self, detached):
+        html = detached.get("/view?path=doc.md").text
+        assert [c["body"] for c in self._json(html, "detached-data")] == [
+            "about the target"
+        ]
+        assert list(self._json(html, "comments-data")) == ["3"]
+        assert html.count('class="marker-btn"') == 1
+        assert html.index('id="detached-comments"') < html.index('id="source"')
+
+    def test_soft_navigation_carries_it_too(self, detached):
+        data = detached.get("/api/source?path=doc.md").json()
+        assert [c["body"] for c in data["detached_comments"]] == ["about the target"]
+        assert list(data["comments_by_block"]) == ["3"]
+
+    def test_app_js_draws_it_on_load_and_after_a_swap(self, detached):
+        """The Pyodide re-render writes table cells only, so it cannot undo it."""
+        app_js = detached.get("/static/app.js").text
+        swap = app_js[app_js.index("function applyDocument("):]
+        swap = swap[:swap.index("function restoreScroll(")]
+        assert "drawDetached(data.detached_comments)" in swap
+        assert swap.index("currentPath = data.path") < swap.index("drawDetached(")
+        assert 'setEmbeddedJson("detached-data", data.detached_comments)' in swap
+        assert 'drawDetached(JSON.parse(' in app_js
+
+    def test_app_js_takes_every_card_from_comment_card_js(self, detached):
+        """One markup for the sidebar, the phone panel and the section."""
+        app_js = detached.get("/static/app.js").text
+        assert "var cards = window.docReviewCard;" in app_js
+        assert "function commentCardHtml" not in app_js
+        assert app_js.count("cards.commentCardHtml(comments[i], getPath())") == 2
+
+    def test_app_js_reply_form_names_the_parent_and_no_line(self, detached):
+        """No JS test drives app.js, so what the form sends is pinned here."""
+        app_js = detached.get("/static/app.js").text
+        form = app_js[app_js.index("function openReplyForm("):]
+        form = form[:form.index("detachedEl.addEventListener(")]
+        assert 'formTpl.content.cloneNode(true).querySelector("form")' in form
+        assert """'[name="line_start"]').remove()""" in form
+        assert """'[name="line_end"]').remove()""" in form
+        assert 'parent.name = "parent_id";' in form
+        assert 'parent.value = button.getAttribute("data-comment-id");' in form
+
+    def test_view_loads_comment_card_before_app_js(self, detached):
+        html = detached.get("/view?path=doc.md").text
+        assert html.index("/static/comment_card.js") < html.index("/static/app.js")
+
+    def test_the_api_lists_detached_comments_last(self, detached):
+        listed = detached.get("/api/comments?path=doc.md").json()
+        assert [(c["body"], c["line_start"]) for c in listed] == [
+            ("about the first", 3), ("about the target", None),
+        ]
+
+    def test_a_detached_comment_can_be_resolved(self, detached):
+        [comment] = detached.get("/api/source?path=doc.md").json()["detached_comments"]
+        detached.post(f"/comment/{comment['id']}/resolve", data={"path": "doc.md"})
+        [comment] = detached.get("/api/source?path=doc.md").json()["detached_comments"]
+        assert comment["resolved"] == 1
+
+    def test_comment_card_behavior(self):
+        result = subprocess.run(
+            ["node", str(Path(__file__).parent / "test_comment_card.js")],
+            capture_output=True, text=True, timeout=30,
+        )
+        assert result.returncode == 0, result.stderr

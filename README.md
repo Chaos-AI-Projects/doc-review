@@ -100,32 +100,25 @@ thread instead of starting a second one. Each comment can be resolved and unreso
 
 The interesting part is where a comment goes when the document changes. Every block carries a
 `block_id` derived from its own normalized source plus an occurrence index, and that id is stored
-with the comment. On every read, a comment is placed by three fallbacks in order:
+with the comment. On every read, the `block_id` is matched against the blocks of the file as it is
+on disk now, and the comment is placed on the block that matches.
 
-1. Its `block_id`, matched against the blocks of the file as it is on disk now.
-2. The `anchor_commit` reverse-blame migration, which walks git history to find where the lines went.
-   This runs on `anchor_commit` alone, so it relocates a comment that has no `block_id` too. It is
-   skipped when the file is untracked or the tree is dirty.
-3. Its stored line numbers.
+A comment whose `block_id` matches no block is **detached**: its text has been edited or removed. It
+is never put on whatever text is at its old line. It has no `line_start` and no `line_end`, and it is
+listed in a section above the document with the text it was written about. It can be answered and
+resolved there. A reply to a detached comment takes its parent's anchor, so the thread stays together.
 
-A comment is never silently reattached to unrelated text. The web view and `GET /api/comments` run
-all of this through the same code, so both place a comment on the same line.
+A row with no `block_id` is placed by its line instead, and is never detached. The `anchor_commit`
+reverse-blame migration walks git history to find where the line went. It is skipped when the file is
+untracked or the tree is dirty, and then the stored line is used. A comment posted on a line in no
+block, such as a blank line between two blocks, has no `block_id` either. It is shown on the nearest
+block above its line, or on the first block when there is none.
 
-`detached` marks a comment the placement is not confident about, and it is set in two cases:
-
-- The comment's stored `block_id` matched no block in the current file. Its block is gone.
-- The comment's line falls in no block at all. That happens above the first block, past the end of
-  the file, and in the gap between two top-level blocks. A comment posted on such a line is born
-  flagged and stays flagged on a file nobody has touched, so `detached` here means "not anchored to a
-  block", not "its anchor was lost". Between blocks, a blank line does this, and so does a line the
-  parser turns into no block, such as a link reference definition. A blank line inside a fence or between
-  loose list items is within that block's line range and anchors normally.
-
-Either way the comment is still shown, grouped under the nearest block at or above its line. A
-comment above the *first* block has no block above it, and groups under that first block instead.
+The web view and `GET /api/comments` place comments through the same code, and so does
+`list_comments.py` for every comment that has a `block_id`.
 
 A comment also keeps `anchor_text`, the source of its block as it was when the comment was written.
-Placement does not use it yet. Comments written before the column existed have none until it is filled
+That is the text the detached section shows. Comments written before the column existed have none until it is filled
 in from the current file or from the file's git history:
 
 ```bash
@@ -150,8 +143,8 @@ JavaScript.
 
 | Route | Body | Purpose |
 | --- | --- | --- |
-| `GET /api/comments?path=<rel>` | — | Comments for a file, placed against the current text and sorted by line. |
-| `POST /api/comments` | JSON | Create a comment or reply. Returns the created comment with `201`. `422` if `parent_id` names no comment, or one on another file or block. |
+| `GET /api/comments?path=<rel>` | — | Comments for a file, placed against the current text and sorted by line, detached ones last. |
+| `POST /api/comments` | JSON | Create a comment or reply. Returns the created comment with `201`. `422` if `parent_id` names no comment, or one on another file or block, and if the lines are missing on anything but a reply to a detached comment. |
 | `GET /api/source?path=<rel>` | — | Raw source, TOC, file id and comments for a file, without rendered blocks. |
 | `GET /api/blame?path=<rel>` | — | Per-line git blame for a tracked file. `404` when untracked, `502` when git does not answer. |
 | `POST /api/render` | JSON | Parse `{"source": "..."}` and return each block's `start_line` and `end_line`. |
@@ -182,8 +175,8 @@ curl 'http://127.0.0.1:28080/api/comments?path=notes/design.md'
 Each entry carries `id`, `file_id`, `file_path`, `line_start`, `line_end`, `author`, `body`,
 `parent_id`, `resolved`, `created_at`, `updated_at`, `detached`, and the anchoring fields
 `block_id`, `block_offset`, `block_context`, `anchor_commit`, `anchor_text` and `quote`. The line
-numbers are where the comment sits in the file as it is on disk now, not where it was written. See
-[Render and review](#render-and-review) for what `detached` does and does not mean.
+numbers are where the comment sits in the file as it is on disk now, not where it was written. They
+are `null` when `detached` is true. See [Render and review](#render-and-review).
 
 Posting a comment:
 
@@ -196,7 +189,8 @@ curl -X POST http://127.0.0.1:28080/api/comments \
 ```
 
 `file_id` comes from `GET /api/source`. Pass `parent_id` to reply to a specific comment; leave it
-out and the server threads the new comment onto whatever its block already carries.
+out and the server threads the new comment onto whatever its block already carries. A reply to a
+detached comment needs no `line_start` or `line_end`.
 
 Pass `quote` to anchor the comment to a span inside its block rather than the whole block. The
 web UI fills it from the text selected when the block is clicked, and highlights it on render. On a
@@ -459,8 +453,8 @@ doc-review/
 ├── view_specs.py      # Row/TOC/header/slide render specs — shared by the Jinja
 │                      # render and the in-browser Pyodide soft swap
 ├── comments_cli.py    # Thin CLI over the JSON comment API
-├── list_comments.py   # Offline comment listing, straight from the DB, with
-│                      # git-blame line relocation
+├── list_comments.py   # Comment listing straight from the DB: no running server,
+│                      # but it needs the server's dependencies installed
 ├── backfill_anchor_text.py # Fill anchor_text on comments that predate it
 ├── parity_fixture.py  # Canonical fixture for server/client render parity
 ├── pyproject.toml     # Package + dev-dependency declaration
@@ -476,6 +470,7 @@ doc-review/
 │   ├── app.js         # Comment interaction + presentation mode
 │   ├── nav_logic.js   # Navigation, key mapping and fullscreen decisions,
 │   │                  # kept pure so they can be tested without a browser
+│   ├── comment_card.js # Markup of a comment and of the detached section
 │   ├── mermaid_init.js # Mermaid container walk, shared by review and deck
 │   └── quote_mark.js  # Selection-anchored comments: match and highlight a quote
 ├── test_db.py         # Data layer tests
@@ -492,6 +487,7 @@ doc-review/
 ├── test_tree_collapse.js # File-tree collapse tests (node)
 ├── test_mermaid_init.js # Mermaid rendering tests (node)
 ├── test_quote_mark.js # Selection-anchor tests (node)
+├── test_comment_card.js # Comment and detached-section markup tests (node)
 └── README.md          # This file
 ```
 

@@ -204,14 +204,21 @@ class TestCliListDetachedTag:
         c.update(over)
         return c
 
+    def _detached(self, **over):
+        """As the server reports one: no line, and maybe no text (DR-26)."""
+        return self._comment(**{
+            "detached": True, "line_start": None, "line_end": None,
+            "anchor_text": None, **over,
+        })
+
     def test_a_detached_comment_is_tagged(self, monkeypatch, capsys):
         out = self._render(
-            monkeypatch, capsys, [self._comment(detached=True)]
+            monkeypatch, capsys, [self._detached()]
         )
         header = out.splitlines()[0]
-        # The whole line, not `"[DETACHED]" in out`: the tag has to land beside
-        # the location it qualifies, and the rest of the line must not move.
-        assert header == "#1 alice L5 [DETACHED]  2026-01-01T00:00"
+        # The whole line, not `"[DETACHED]" in out`: the tag stands where the
+        # location would, and the rest of the line must not move.
+        assert header == "#1 alice [DETACHED]  2026-01-01T00:00"
 
     def test_a_placed_comment_is_not_tagged(self, monkeypatch, capsys):
         out = self._render(
@@ -225,18 +232,34 @@ class TestCliListDetachedTag:
 
     def test_detached_and_resolved_compose(self, monkeypatch, capsys):
         out = self._render(
-            monkeypatch, capsys, [self._comment(detached=True, resolved=1)]
+            monkeypatch, capsys, [self._detached(resolved=1)]
         )
         header = out.splitlines()[0]
-        assert header == "#1 alice L5 [DETACHED] [RESOLVED]  2026-01-01T00:00"
+        assert header == "#1 alice [DETACHED] [RESOLVED]  2026-01-01T00:00"
 
-    def test_a_range_keeps_its_span_beside_the_tag(self, monkeypatch, capsys):
+    def test_a_range_prints_its_span(self, monkeypatch, capsys):
+        out = self._render(
+            monkeypatch, capsys, [self._comment(line_start=5, line_end=7)],
+        )
+        assert out.splitlines()[0] == "#1 alice L5-7  2026-01-01T00:00"
+
+    def test_a_detached_comment_prints_the_text_it_was_about(
+        self, monkeypatch, capsys
+    ):
+        """DR-26: there is no line to look up, so the text has to be here."""
         out = self._render(
             monkeypatch, capsys,
-            [self._comment(detached=True, line_start=5, line_end=7)],
+            [self._detached(anchor_text="## Old\nheading", quote="Old")],
         )
-        header = out.splitlines()[0]
-        assert header == "#1 alice L5-7 [DETACHED]  2026-01-01T00:00"
+        assert out.splitlines()[1:5] == [
+            "  | ## Old", "  | heading", "  > Old", "  a note",
+        ]
+
+    def test_a_placed_comment_does_not_print_its_block(self, monkeypatch, capsys):
+        out = self._render(
+            monkeypatch, capsys, [self._comment(anchor_text="the block")],
+        )
+        assert out.splitlines()[1] == "  a note"
 
     def test_a_detached_reply_is_tagged_too(self, monkeypatch, capsys):
         """A reply is placed by the same loop, so it detaches the same way.
@@ -248,10 +271,10 @@ class TestCliListDetachedTag:
         """
         out = self._render(
             monkeypatch, capsys,
-            [self._comment(detached=True, parent_id=4)],
+            [self._detached(parent_id=4)],
         )
         header = out.splitlines()[0]
-        assert header == "#1 alice L5 [DETACHED] (reply)  2026-01-01T00:00"
+        assert header == "#1 alice [DETACHED] (reply)  2026-01-01T00:00"
 
     def test_a_span_anchored_comment_prints_its_quote(self, monkeypatch, capsys):
         """DR-7: the quoted span is what the comment is about.
@@ -348,3 +371,14 @@ class TestCliListDetachedTag:
         assert "[DETACHED]" in headers[f"#{root_id}"]
         assert "[DETACHED]" in headers[f"#{reply_id}"]
         assert "(reply)" in headers[f"#{reply_id}"]
+
+        # The listing gives no line for a detached comment, so a reply to one
+        # is posted without a line (DR-26).
+        result = subprocess.run(
+            [sys.executable, "comments_cli.py", "--base-url", server_url,
+             "post", "--path", "test.md", "--file-id", fid,
+             "--body", "late answer", "--parent-id", str(root_id)],
+            capture_output=True, text=True, timeout=10,
+            cwd=str(Path(__file__).parent),
+        )
+        assert result.returncode == 0, result.stderr

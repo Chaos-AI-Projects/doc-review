@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""List a file's comments across all versions, relocating lines via git blame.
+"""List a file's comments across all versions, placed as the web view places them.
+
+A comment that has a block_id is on that block, or detached when the block is
+gone (DR-26).  An older row's lines are followed through git blame.
 
 CLI usage:
     python list_comments.py --file PATH [--repo PATH] [--db PATH]
                             [--include-resolved | --open-only] [--json]
 
-Reuses db.get_connection / db.list_comments and file_id helpers.
-Does NOT touch server.py, renderer.py, or the DB schema.
+Reads comments.db directly, so no server has to be running, and writes nothing
+to its rows.
 """
 
 import argparse
@@ -16,6 +19,7 @@ from pathlib import Path
 
 from db import get_connection, init_db, list_comments, list_comments_by_path
 from file_id import content_hash_id
+from server import _anchor_blocks, _resolve_comment_blocks
 
 
 def _run_git(repo: str, *args: str, timeout: int = 10) -> subprocess.CompletedProcess:
@@ -128,6 +132,30 @@ def _forward_map_lines(
     return min(mapped_lines), max(mapped_lines), "mapped"
 
 
+def _place_by_block(conn, target: Path, rows: list[dict], results: list[dict]) -> None:
+    """Overwrite the blame answer in *results* for each row with a block_id."""
+    anchored = [row for row in rows if row["block_id"]]
+    source = ""
+    blocks = []  # a deleted file holds no block, so all of its comments detach
+    if target.is_file():
+        source = target.read_text(encoding="utf-8", errors="replace")
+        blocks = _anchor_blocks(source, target)
+    _resolve_comment_blocks(conn, anchored, blocks, target, len(source.splitlines()))
+    placed = {row["id"]: row for row in anchored}
+    for entry in results:
+        row = placed.get(entry["id"])
+        if row is None:
+            continue
+        entry["current_line_start"] = row["line_start"]
+        entry["current_line_end"] = row["line_end"]
+        if row["detached"]:
+            entry["status"] = "detached"
+        elif row["line_start"] == entry["original_line_start"]:
+            entry["status"] = "current"
+        else:
+            entry["status"] = "mapped"
+
+
 def collect_comments(
     file_path: str,
     repo: str,
@@ -140,7 +168,9 @@ def collect_comments(
     - original_line_start, original_line_end: as stored in the DB
     - current_line_start, current_line_end: translated to current version (or None)
     - original_commit: short commit hash where the comment was anchored (or None)
-    - status: 'current', 'mapped', or 'removed'
+    - status: 'current', 'mapped', 'detached' (the comment's block is gone), or
+      'removed' (blame lost the line of a row that has no block_id)
+    - anchor_text: the source of the block it was written on, when recorded
     - file_id: the blob/hash the comment was stored against
     """
     abs_file = str(Path(file_path).resolve())
@@ -168,6 +198,7 @@ def collect_comments(
     init_db(conn)
 
     results = []
+    rows = []
     seen_ids = set()
 
     # Fast path: fetch comments that have file_path set (direct indexed query)
@@ -176,6 +207,7 @@ def collect_comments(
         if c["id"] in seen_ids:
             continue
         seen_ids.add(c["id"])
+        rows.append(c)
 
         entry = {
             "id": c["id"],
@@ -187,6 +219,7 @@ def collect_comments(
             "updated_at": c["updated_at"],
             "parent_id": c["parent_id"],
             "quote": c["quote"],
+            "anchor_text": c["anchor_text"],
             "original_line_start": c["line_start"],
             "original_line_end": c["line_end"],
             "original_commit": None,
@@ -229,6 +262,7 @@ def collect_comments(
             if c["id"] in seen_ids:
                 continue
             seen_ids.add(c["id"])
+            rows.append(c)
 
             entry = {
                 "id": c["id"],
@@ -240,6 +274,7 @@ def collect_comments(
                 "updated_at": c["updated_at"],
                 "parent_id": c["parent_id"],
                 "quote": c["quote"],
+                "anchor_text": c["anchor_text"],
                 "original_line_start": c["line_start"],
                 "original_line_end": c["line_end"],
                 "original_commit": None,
@@ -280,11 +315,12 @@ def collect_comments(
 
             results.append(entry)
 
+    _place_by_block(conn, Path(abs_file), rows, results)
     conn.close()
 
-    # Sort by current line (removed comments at the end)
+    # Sort by current line (comments on no line at the end)
     results.sort(key=lambda x: (
-        x["status"] == "removed",
+        x["status"] in ("removed", "detached"),
         x["current_line_start"] or 0,
         x["id"],
     ))
@@ -303,6 +339,8 @@ def format_text(results: list[dict], file_path: str) -> str:
     for c in results:
         if c["status"] == "removed":
             loc = "REMOVED (line deleted)"
+        elif c["status"] == "detached":
+            loc = "DETACHED (text not in the file)"
         else:
             if c["current_line_start"] == c["current_line_end"]:
                 loc = f"L{c['current_line_start']}"
@@ -323,6 +361,9 @@ def format_text(results: list[dict], file_path: str) -> str:
 
         resolved_tag = " [RESOLVED]" if c["resolved"] else ""
         lines.append(f"  #{c['id']} by {c['author']}{resolved_tag}{origin}")
+        if c["status"] == "detached" and c["anchor_text"]:
+            for text_line in c["anchor_text"].split("\n"):
+                lines.append(f"    | {text_line}")
         if c.get("quote"):
             for quote_line in c["quote"].split("\n"):
                 lines.append(f"    > {quote_line}")
@@ -335,8 +376,8 @@ def format_text(results: list[dict], file_path: str) -> str:
 
 def main():
     parser = argparse.ArgumentParser(
-        description="List a file's comments across all versions, "
-                    "relocating lines via git blame."
+        description="List a file's comments across all versions, placed "
+                    "as the web view places them."
     )
     parser.add_argument("--file", required=True, help="Path to the file")
     parser.add_argument("--repo", default=None,

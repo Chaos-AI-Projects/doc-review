@@ -349,9 +349,15 @@ body:not(:has(.file-nav .toc-section)) #nav-col-toggle {
     margin-left: 1rem;
 }
 
+/* The detached section and the document share a column beside the sidebar. */
+.review-main {
+    flex: 1 1 0;
+    min-width: 0;
+    width: 100%;
+}
+
 /* ── Source lines table ── */
 .source-lines {
-    flex: 1 1 0;
     border-collapse: collapse;
     font-family: "SF Mono", "Fira Code", "Consolas", monospace;
     font-size: 14px;
@@ -747,18 +753,29 @@ mark.comment-quote {
    sidebar is narrow enough that 1rem is easy to miss. */
 .comment-card.reply { border-left: 3px solid var(--accent); margin-left: 1rem; }
 
-.detached-badge {
-    display: inline-block;
-    background: var(--warn-bg);
-    color: var(--warn-fg);
-    padding: .1rem .35rem;
-    border-radius: 3px;
-    font-size: .7rem;
-    font-weight: 600;
-}
-
-.comment-card.detached {
+/* ── Detached comments, above the document (DR-26) ── */
+.detached-section {
+    border: 1px solid var(--border);
     border-left: 3px solid var(--warn-edge);
+    border-radius: 6px;
+    background: var(--surface);
+    padding: .5rem .75rem;
+    margin-bottom: 1rem;
+}
+.detached-section summary { cursor: pointer; font-size: .85rem; font-weight: 600; }
+.detached-thread { margin-top: .75rem; }
+.detached-thread .comment-form { margin-bottom: .75rem; }
+.anchor-text {
+    max-height: 12em;
+    overflow-y: auto;
+    border-left: 3px solid var(--quote-rule);
+    color: var(--text-muted);
+    font-family: inherit;
+    font-size: .85rem;
+    margin-bottom: .35rem;
+    padding-left: .5rem;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
 }
 
 .reply-badge {

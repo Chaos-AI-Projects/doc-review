@@ -12,6 +12,7 @@
     var isMobile = window.matchMedia("(max-width: 768px)").matches;
     var presenting = false;  // presentation mode is read-only (#452)
     var quoteLogic = window.docReviewQuote;  // selection anchors (DR-7)
+    var cards = window.docReviewCard;  // comment markup (DR-26)
 
     /* The Files button and its panel live in static/files_panel.js (DR-14).
      * On a phone the Contents column opens from its own button below. */
@@ -161,76 +162,6 @@
         });
     }
 
-    /* ── Build comment HTML ── */
-
-    function escapeHtml(s) {
-        var d = document.createElement("div");
-        d.textContent = s;
-        return d.innerHTML;
-    }
-
-    function commentCardHtml(c) {
-        var cls = "comment-card" + (c.resolved ? " resolved" : "");
-        // Indent by the depth the server resolved, not by parent_id (#465
-        // Phase 2): a reply whose root is not in *this block's* list — a
-        // parent on another file, a root that detached to another block —
-        // comes back at depth 0, because indenting it under nothing would
-        // claim a thread that is not on screen.  The badge below still says
-        // it is a reply.
-        if (c.depth) cls += " reply";
-        if (c.detached) cls += " detached";
-        var html = '<div class="' + cls + '">';
-        html += '<div class="comment-meta">';
-        if (c.parent_id) {
-            html += '<span class="reply-badge">reply</span> ';
-        }
-        if (c.detached) {
-            // The block this was written about is gone (#465): say so rather
-            // than let it read as a comment on whatever text it landed next to.
-            html += '<span class="detached-badge" title="The text this comment' +
-                ' was written about has changed or been removed">detached</span> ';
-        }
-        html +=
-            "<strong>" +
-            escapeHtml(c.author) +
-            "</strong> &middot; L" +
-            c.line_start +
-            (c.line_end !== c.line_start ? "-" + c.line_end : "") +
-            " &middot; " +
-            escapeHtml(c.created_at.slice(0, 16)) +
-            (c.resolved ? " &middot; <em>resolved</em>" : "") +
-            "</div>";
-        if (c.quote) {
-            // DR-7: the span this comment is about, not just its block.
-            html += '<blockquote class="comment-quote-text">' +
-                escapeHtml(c.quote) + "</blockquote>";
-        }
-        html += '<div class="comment-body">' + escapeHtml(c.body) + "</div>";
-        html += '<div class="comment-actions">';
-        if (!c.resolved) {
-            html +=
-                '<form method="post" action="/comment/' +
-                c.id +
-                '/resolve" style="display:inline">' +
-                '<input type="hidden" name="path" value="' +
-                escapeHtml(getPath()) +
-                '">' +
-                '<button type="submit">Resolve</button></form>';
-        } else {
-            html +=
-                '<form method="post" action="/comment/' +
-                c.id +
-                '/unresolve" style="display:inline">' +
-                '<input type="hidden" name="path" value="' +
-                escapeHtml(getPath()) +
-                '">' +
-                '<button type="submit">Unresolve</button></form>';
-        }
-        html += "</div>";
-        html += "</div>";
-        return html;
-    }
-
     function getPath() {
         return new URLSearchParams(window.location.search).get("path") || "";
     }
@@ -281,7 +212,7 @@
             : "Lines " + startLine + "-" + endLine;
         var html = "<h3>" + label + "</h3>";
         for (var i = 0; i < comments.length; i++) {
-            html += commentCardHtml(comments[i]);
+            html += cards.commentCardHtml(comments[i], getPath());
         }
         html += commentFormHtml(startLine, endLine, quote);
 
@@ -315,7 +246,7 @@
         var comments = commentsData[String(startLine)] || [];
         var html = "";
         for (var i = 0; i < comments.length; i++) {
-            html += commentCardHtml(comments[i]);
+            html += cards.commentCardHtml(comments[i], getPath());
         }
         html += commentFormHtml(startLine, endLine, quote);
 
@@ -332,6 +263,44 @@
             });
         }
     }
+
+    /* ── Detached comments, above the document (DR-26) ──
+     *
+     * Drawn on load and again after a soft swap.  The Pyodide re-render writes
+     * table cells only, so it leaves the section alone.  `currentPath` rather
+     * than getPath(): a swap draws before it pushes the new URL. */
+
+    var detachedEl = document.getElementById("detached-comments");
+
+    function drawDetached(comments) {
+        detachedEl.innerHTML = cards.detachedSectionHtml(comments, currentPath);
+    }
+    drawDetached(JSON.parse(document.getElementById("detached-data").textContent));
+
+    /* The comment form, answering one detached comment.  It sends no line: the
+     * server gives the reply its parent's anchor. */
+    function openReplyForm(button) {
+        var old = detachedEl.querySelector(".comment-form");
+        if (old) old.remove();
+        var form = formTpl.content.cloneNode(true).querySelector("form");
+        form.querySelector('[name="line_start"]').remove();
+        form.querySelector('[name="line_end"]').remove();
+        var parent = document.createElement("input");
+        parent.type = "hidden";
+        parent.name = "parent_id";
+        parent.value = button.getAttribute("data-comment-id");
+        form.appendChild(parent);
+        form.querySelector(".cancel-btn").addEventListener("click", function () {
+            form.remove();
+        });
+        button.closest(".comment-card").after(form);
+        form.querySelector("textarea").focus();
+    }
+
+    detachedEl.addEventListener("click", function (e) {
+        var button = e.target.closest(".reply-btn");
+        if (button) openReplyForm(button);
+    });
 
     /* ── Event delegation for block content and markers ── */
 
@@ -537,6 +506,7 @@
         sourceBody.innerHTML = "";
         sourceBody.appendChild(buildSourceRows(renderer, blocks));
         markAllQuotes();
+        drawDetached(data.detached_comments);
         renderToc(renderer, data.toc);
         updateNavActive();
         document.querySelectorAll(".inline-comments").forEach(function (el) {
@@ -546,6 +516,7 @@
             '<p class="sidebar-hint">Click a block to add a comment.</p>';
         // Keep the embedded blobs consistent with what is on screen.
         setEmbeddedJson("comments-data", commentsData);
+        setEmbeddedJson("detached-data", data.detached_comments);
         setEmbeddedJson("current-path-data", currentPath);
         setEmbeddedJson("source-data", data.source);
         refreshPresentToggle();

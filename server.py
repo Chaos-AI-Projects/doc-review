@@ -722,18 +722,11 @@ def _parent_for_new_comment(
     placed by its line, which is often this very block.
 
     And "another block" has to mean the block the parent is *displayed* on, not
-    the id it was stored with.  The read path re-places a row whose block is
-    gone from the document (#468), so once somebody edits the paragraph a
-    comment sits on, its stored id names no block while the comment still
-    renders — under the block at its line, flagged ``detached``.  Comparing
-    stored ids there would refuse a create that produces a properly nested
-    reply, and say "another block" about the block the reader can see the
-    parent on.  So the parent is put through ``_rendered_block_of()``, which
-    answers the whole of that question — matcher first, then the same fall back
-    to the line the view uses — because the half-answer cuts both ways: a
-    detached parent whose fallback group *is* this block would be refused for a
-    block neither comment is on, and one whose fallback group is another block
-    would be accepted although the reply comes back a root at ``depth 0``.
+    the id it was stored with, so the parent is put through
+    ``_rendered_block_of()``: a copy of a repeated block keeps its text and
+    changes its number.  A *detached* parent is displayed on no block at all
+    (DR-26), so it is never on another one, and the reply joins it in the
+    detached section (``_new_comment_anchor()``).
 
     The file check runs before the block check, and for a parent both would
     refuse that order decides which of the two the caller is told (#503 item 2).
@@ -785,7 +778,7 @@ def _parent_for_new_comment(
 
 
 def _thread_root_of(
-    comments: list[dict], group_of: dict[int, int]
+    comments: list[dict], group_of: dict[int, int | None]
 ) -> dict[int, dict]:
     """Map every comment to the root of its thread *within its own block group*.
 
@@ -798,8 +791,9 @@ def _thread_root_of(
     it as this comment's root would indent the reply under nothing and sort it
     by a timestamp from a thread that is not on screen, which can put it above
     the root of the block it is actually in.  Parent and child normally share a
-    block, and so share a group; they come apart when a comment detaches, and
-    then the reply has to stand on its own.
+    block, and so share a group; they come apart when only one of them
+    detaches, and then the reply has to stand on its own.  The detached comments
+    of a file are one group, so a thread among them stays a thread.
 
     Every comment resolves to a member of *comments* in its own group (its own
     row at worst), so the caller can order by thread without any row falling
@@ -871,40 +865,20 @@ def _rendered_block_of(comment: dict, target: Path) -> dict | None:
     """The block *comment* is displayed on in *target* as it is on disk now.
 
     The answer ``_resolve_comment_blocks()`` reaches for the view, for a single
-    row and without the migration or the backfill it does on the way: what
-    ``_matching_block()`` makes of the stored id, and — when that matches
-    nothing — the same fall back to the line that puts a *detached* comment
-    somewhere the reader can still see it.
+    row and without the migration or the backfill it does on the way.  Asking it
+    this way is what keeps the create route and the read path from disagreeing
+    about which block a comment is on (#473 item 3).
 
-    Both steps are needed, because both are what the reader is shown.  A
-    detached row is not an unplaced one: ``_matching_block()`` returning
-    ``None`` says the text is gone, and the view answers that by grouping the
-    comment under the block at its line — or, for a line inside no block, the
-    nearest one above — and flagging it ``detached`` (#468/#496/#497).
-    Stopping at the matcher and calling ``None`` "no opinion" would let a reply
-    hang off a parent the reader sees in another group, at ``depth 0``, which
-    is the 201-that-is-not-a-reply the guard exists to refuse.
+    ``None`` when the comment is *detached*: its text is gone from the document,
+    and the view draws it under no block (DR-26).
 
-    Asking it this way is what keeps the create-time parent guard and the read
-    path from disagreeing about which block a comment is on (#473 item 3); a
-    guard reading the stored id directly rejects replies to any comment whose
-    paragraph has since been edited.
-
-    Two things it deliberately does not answer.  A row carrying no ``block_id``
-    gets ``None`` rather than the block at its line: the read path *invents* an
+    ``None`` too for a row carrying no ``block_id``.  The read path *invents* an
     identity for such a row and backfills it, and a create-time guard that
     refused on an invented one would be guessing block identity from a line
-    number, which is the mistake Phase 1 exists to avoid.  And the placement is
-    computed from the line as stored: the blame migration that could move it
-    first (#406) shells out to git and persists, which is not a thing to do
-    inside a create guard — it has already run on every read of this file, so
-    the stored line is the one the last view placed by.
+    number, which is the mistake Phase 1 exists to avoid.
 
-    ``None`` for an unreadable file or one that renders to no blocks is the same
-    answer for the same reason: there is no placement to compare against.  Both
-    are reachable only if the file changes between deriving the new comment's
-    own anchor and this call — with the file unreadable or blockless at anchor
-    time the reply has no ``block_id`` of its own and the caller never asks.
+    And ``None`` for an unreadable file, which has no placement to compare
+    against.
     """
     if not comment.get("block_id"):
         return None
@@ -913,28 +887,69 @@ def _rendered_block_of(comment: dict, target: Path) -> dict | None:
     except OSError:
         return None
     blocks = _anchor_blocks(source, target)
-    if not blocks:
-        return None
     by_digest: dict[str, list[dict]] = {}
     for b in blocks:
         by_digest.setdefault(b["block_id"].rsplit("-", 1)[0], []).append(b)
-    matched = _matching_block(comment, {b["block_id"]: b for b in blocks}, by_digest)
-    if matched is not None:
-        return matched
-    # Detached: placed exactly as the view places it, through the view's own
-    # helpers, so the two cannot drift apart into disagreeing about the group a
-    # reader is looking at.
-    fallback = _block_at_line(blocks, comment["line_start"])
-    if fallback is not None:
-        return fallback
-    by_start = {b["start_line"]: b for b in blocks}
-    return by_start[_nearest_block_start(blocks, comment["line_start"])]
+    return _matching_block(comment, {b["block_id"]: b for b in blocks}, by_digest)
+
+
+def _new_comment_anchor(
+    conn,
+    *,
+    path: str,
+    target: Path,
+    line_start: int | None,
+    line_end: int | None,
+    parent_id: int | None,
+) -> dict:
+    """Where a new comment goes: its thread, lines and block, as stored.
+
+    A reply to a detached comment takes its parent's anchor (DR-26).  The two
+    are about the same lost text, so they have to be placed together from then
+    on, and a line given with such a reply has nothing to say about it.  Every
+    other comment needs its lines.
+    """
+    anchor = {}
+    if line_start is not None:
+        anchor = _block_anchor_for_new_comment(target, line_start)
+    thread_on = _parent_for_new_comment(
+        conn,
+        explicit=parent_id,
+        block_id=anchor.get("block_id"),
+        path=path,
+        target=target,
+    )
+    if parent_id:
+        parent = get_comment(conn, thread_on)
+        if parent["block_id"] and _rendered_block_of(parent, target) is None:
+            return {
+                "parent_id": thread_on,
+                **{column: parent[column] for column in (
+                    "line_start", "line_end", "anchor_commit", "block_id",
+                    "block_offset", "block_context", "anchor_text",
+                )},
+            }
+    if line_start is None or line_end is None:
+        raise HTTPException(
+            status_code=422,
+            detail="line_start and line_end are required, "
+            "except on a reply to a detached comment",
+        )
+    return {
+        "parent_id": thread_on,
+        "line_start": line_start,
+        "line_end": line_end,
+        "anchor_commit": _git_head_if_clean(target),
+        **anchor,
+    }
 
 
 def _resolve_comment_blocks(
     conn, comments: list[dict], blocks: list[dict], target: Path, total_lines: int
-) -> dict[int, int]:
+) -> dict[int, int | None]:
     """Anchor each comment to a block, and say which one (by start line).
+
+    ``None`` for a detached comment, which is on no block.
 
     Resolution order (#465):
 
@@ -942,8 +957,8 @@ def _resolve_comment_blocks(
        for how one of several identical blocks is chosen) — survives the block
        being moved, and works on dirty trees and non-git roots, where the blame
        migration cannot run at all;
-    2. else the ``anchor_commit`` reverse-blame migration (#406);
-    3. else the stored line numbers.
+    2. for a row that has no ``block_id``, the line the ``anchor_commit``
+       reverse-blame migration (#406) followed it to, else the stored one.
 
     The blame migration runs first because it is the one step that *persists*:
     it owns the stored anchor, as it has since #406.  A block-id match then
@@ -959,22 +974,22 @@ def _resolve_comment_blocks(
     evidence with a guess and reporting the result as attached is the worst of
     both; ``detached`` is what says an anchor was genuinely lost.
 
-    Comments are never dropped: one that matches nothing still comes back,
-    grouped under the nearest block and flagged ``detached`` so the reader can
-    see it has lost its text instead of trusting it against unrelated content.
+    A comment whose ``block_id`` matches nothing is *detached*: its text is gone.
+    It is never dropped, and never put on whatever text now sits at its line
+    (DR-26).  It comes back with no lines and no block, and its ``anchor_text``
+    is what says what it was about.
+
     A row that had no ``block_id`` and resolved by line gets one written back,
     so the DB self-heals as files are viewed — but only when the served file is
     not a dirty tracked file.  There the blame migration has not run, so the
     stored line may already have drifted, and a block id written from it would
     outrank blame forever and cement the drift.
     """
-    _migrate_comment_anchors(conn, comments, target, total_lines)
-
     by_id = {b["block_id"]: b for b in blocks}
     by_digest: dict[str, list[dict]] = {}
     for b in blocks:
         by_digest.setdefault(b["block_id"].rsplit("-", 1)[0], []).append(b)
-    group_of: dict[int, int] = {}
+    group_of: dict[int, int | None] = {}
     unmatched: list[dict] = []
     # Shells out to git, so it is answered at most once per view and only if a
     # row actually needs backfilling — in the steady state, where every comment
@@ -1013,37 +1028,36 @@ def _resolve_comment_blocks(
         group_of[c["id"]] = block["start_line"]
 
     for c in unmatched:
+        c["detached"] = bool(c.get("block_id"))
+        if c["detached"]:
+            c["line_start"] = c["line_end"] = None
+            group_of[c["id"]] = None
+            continue
         block = _block_at_line(blocks, c["line_start"])
         if block is None:
             # No block at this line: past the end of the file, or between
-            # blocks.  Keep it visible, but say that it is adrift.
-            c["detached"] = True
+            # blocks.  Its line is all this row has, so keep it visible there.
             group_of[c["id"]] = _nearest_block_start(blocks, c["line_start"])
         else:
-            # A stored block_id that matched nothing means the block it was
-            # written about is gone; the line-based hit is a coincidence, not
-            # the same text.
-            c["detached"] = bool(c.get("block_id"))
             group_of[c["id"]] = block["start_line"]
-            if not c.get("block_id"):
-                if backfill_blocked is None:
-                    backfill_blocked = _is_tracked_and_dirty(target)
-                if not backfill_blocked:
-                    offset = normalized_offset(
-                        block["raw"], c["line_start"] - block["start_line"]
-                    )
-                    set_comment_block_id(
-                        conn,
-                        c["id"],
-                        block["block_id"],
-                        offset,
-                        block_context=block["block_context"],
-                        anchor_text=block["raw"],
-                    )
-                    c["block_id"] = block["block_id"]
-                    c["block_offset"] = offset
-                    c["block_context"] = block["block_context"]
-                    c["anchor_text"] = block["raw"]
+            if backfill_blocked is None:
+                backfill_blocked = _is_tracked_and_dirty(target)
+            if not backfill_blocked:
+                offset = normalized_offset(
+                    block["raw"], c["line_start"] - block["start_line"]
+                )
+                set_comment_block_id(
+                    conn,
+                    c["id"],
+                    block["block_id"],
+                    offset,
+                    block_context=block["block_context"],
+                    anchor_text=block["raw"],
+                )
+                c["block_id"] = block["block_id"]
+                c["block_offset"] = offset
+                c["block_context"] = block["block_context"]
+                c["anchor_text"] = block["raw"]
         # Nothing on this path moves a stale line, so it can still name a line
         # the file has since lost — `L7` of a 3-line file, which the reader
         # cannot scroll to (#468).  Clamped last, so the group and the backfill
@@ -1057,7 +1071,7 @@ def _resolve_comment_blocks(
 
 def _placed_comments(
     conn, path: str, file_path: Path, blocks: list[dict], total_lines: int
-) -> tuple[list[dict], dict[int, int]]:
+) -> tuple[list[dict], dict[int, int | None]]:
     """Load *path*'s comments and place them against the current render.
 
     The single entry point for **every** read surface (#468).  Before this,
@@ -1075,7 +1089,8 @@ def _placed_comments(
     means "where this comment is now" on both surfaces or on neither.
 
     Returns the comments (unordered — each surface sorts for its own reader)
-    and each one's containing block start line, which only the view uses.
+    and each one's containing block start line, which only the view uses.  A
+    detached comment has neither: its lines and its block are ``None``.
     """
     # Look up comments by file_path — the stable identity across edits (#404).
     # Merge in legacy rows (file_path IS NULL) that match the current content
@@ -1089,8 +1104,9 @@ def _placed_comments(
     ]
     comments = comments + legacy
 
-    # Anchor every comment to a block: by block_id (#465), else by the
-    # anchor_commit blame migration (#406), else by its stored lines.
+    # The blame migration (#406) first, so a row with no block_id is placed by
+    # the line it moved to.
+    _migrate_comment_anchors(conn, comments, file_path, total_lines)
     group_of = _resolve_comment_blocks(conn, comments, blocks, file_path, total_lines)
     return comments, group_of
 
@@ -1113,7 +1129,8 @@ async def index(request: Request):
 
 # Keys of build_view_payload() that /api/source exposes; `blocks` is omitted
 # because the client renders them through its own warm runtime (#447).
-API_SOURCE_KEYS = ("path", "file_id", "source", "toc", "comments_by_block")
+API_SOURCE_KEYS = ("path", "file_id", "source", "toc", "comments_by_block",
+                   "detached_comments")
 
 
 def build_view_payload(path: str) -> dict:
@@ -1154,7 +1171,7 @@ def build_view_payload(path: str) -> dict:
         comments = sorted(
             comments,
             key=lambda c: (
-                group_of[c["id"]],
+                group_of[c["id"]] or 0,
                 root_of[c["id"]]["created_at"],
                 root_of[c["id"]]["id"],
                 c["depth"],
@@ -1167,9 +1184,12 @@ def build_view_payload(path: str) -> dict:
         # One list per block, as #402 left it: no reply_map, no nested markup.
         # The nesting Phase 2 adds is carried by `depth` and by the order, so
         # every comment — root, reply, or reply whose root is elsewhere —
-        # still appears in exactly one block's list.
+        # still appears in exactly one block's list, or in the detached one.
+        detached = [c for c in comments if c["detached"]]
         comments_by_block: dict[int, list[dict]] = {}
         for c in comments:
+            if c["detached"]:
+                continue
             comments_by_block.setdefault(group_of[c["id"]], []).append(c)
     finally:
         conn.close()
@@ -1180,6 +1200,7 @@ def build_view_payload(path: str) -> dict:
         "source": source,
         "toc": toc,
         "comments_by_block": comments_by_block,
+        "detached_comments": detached,
         "blocks": blocks,
     }
 
@@ -1266,8 +1287,8 @@ async def add_comment(
     request: Request,
     file_id: str = Form(...),
     path: str = Form(...),
-    line_start: int = Form(...),
-    line_end: int = Form(...),
+    line_start: int | None = Form(None),
+    line_end: int | None = Form(None),
     author: str = Form("anon"),
     body: str = Form(...),
     parent_id: int | None = Form(None),
@@ -1277,32 +1298,30 @@ async def add_comment(
     """Create a comment (or reply) and redirect back to the file view."""
     target = _resolve_typed_file(path, REVIEW_EXTS)  # validate path is inside source root
     selected = _quote_for_new_comment(selected)
-    anchor = _block_anchor_for_new_comment(target, line_start)
     conn = _conn()
     try:
         create_comment(
             conn,
             file_id=file_id,
-            line_start=line_start,
-            line_end=line_end,
             author=_author_from_request(request, author),
             body=body,
-            parent_id=_parent_for_new_comment(
+            file_path=path,
+            quote=selected,
+            **_new_comment_anchor(
                 conn,
-                explicit=parent_id,
-                block_id=anchor.get("block_id"),
                 path=path,
                 target=target,
+                line_start=line_start,
+                line_end=line_end,
+                parent_id=parent_id,
             ),
-            file_path=path,
-            anchor_commit=_git_head_if_clean(target),
-            quote=selected,
-            **anchor,
         )
     finally:
         conn.close()
+    # Only a reply to a detached comment is posted without a line.
+    fragment = "detached-comments" if line_start is None else f"L{line_start}"
     return RedirectResponse(
-        url=f"/view?path={quote(path)}#L{line_start}",
+        url=f"/view?path={quote(path)}#{fragment}",
         status_code=303,
     )
 
@@ -1339,8 +1358,9 @@ async def api_get_comments(path: str = Query(...)):
     """Return JSON list of comments for a file.
 
     ``line_start``/``line_end`` are where the comment sits in the file *as it
-    is on disk now*, and ``detached`` says when that could not be worked out —
-    the same placement ``/view`` shows, through the same code (#468).
+    is on disk now* — the same placement ``/view`` shows, through the same code
+    (#468).  A ``detached`` comment has no lines, because its text is gone, and
+    is listed last.
     """
     # Validates the path is inside the source root, returns 403/404.
     file_path = _resolve_typed_file(path, REVIEW_EXTS)
@@ -1356,7 +1376,9 @@ async def api_get_comments(path: str = Query(...)):
         )
         # Sorted by the *placed* line, so the listing reads in the order the
         # reader will meet the comments in the file.
-        comments.sort(key=lambda c: (c["line_start"], c["created_at"]))
+        comments.sort(
+            key=lambda c: (c["detached"], c["line_start"] or 0, c["created_at"])
+        )
     finally:
         conn.close()
     return JSONResponse(content=comments)
@@ -1365,8 +1387,8 @@ async def api_get_comments(path: str = Query(...)):
 class _CommentCreate(BaseModel):
     file_id: str
     path: str
-    line_start: int
-    line_end: int
+    line_start: int | None = None
+    line_end: int | None = None
     author: str = "anon"
     body: str
     parent_id: int | None = None
@@ -1378,27 +1400,23 @@ async def api_post_comment(payload: _CommentCreate, request: Request):
     """Create a comment from a JSON body, return the created comment as JSON."""
     target = _resolve_typed_file(payload.path, REVIEW_EXTS)
     selected = _quote_for_new_comment(payload.quote)
-    anchor = _block_anchor_for_new_comment(target, payload.line_start)
     conn = _conn()
     try:
         comment = create_comment(
             conn,
             file_id=payload.file_id,
-            line_start=payload.line_start,
-            line_end=payload.line_end,
             author=_author_from_request(request, payload.author),
             body=payload.body,
-            parent_id=_parent_for_new_comment(
+            file_path=payload.path,
+            quote=selected,
+            **_new_comment_anchor(
                 conn,
-                explicit=payload.parent_id,
-                block_id=anchor.get("block_id"),
                 path=payload.path,
                 target=target,
+                line_start=payload.line_start,
+                line_end=payload.line_end,
+                parent_id=payload.parent_id,
             ),
-            file_path=payload.path,
-            anchor_commit=_git_head_if_clean(target),
-            quote=selected,
-            **anchor,
         )
     finally:
         conn.close()

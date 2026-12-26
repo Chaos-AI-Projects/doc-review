@@ -55,6 +55,9 @@
     </script>
 
     <div class="review-container">
+        <div class="review-main">
+        {# DR-26: comments whose text is gone, drawn by app.js. #}
+        <section id="detached-comments"></section>
         <!-- Source blocks -->
         <table class="source-lines" id="source">
             <tbody>
@@ -73,6 +76,7 @@
             {% endfor %}
             </tbody>
         </table>
+        </div>
 
         <!-- Comment sidebar (desktop) / inline panel (mobile) -->
         <aside class="comment-sidebar" id="sidebar">
@@ -110,6 +114,9 @@
 <script id="comments-data" type="application/json">
 {{ comments_by_block | safe_tojson }}
 </script>
+<script id="detached-data" type="application/json">
+{{ detached_comments | safe_tojson }}
+</script>
 
 <!-- Raw markdown source for Pyodide in-browser rendering (#445) -->
 <script id="source-data" type="application/json">
@@ -122,6 +129,7 @@
 <script src="/static/deck_dom.js?v={{ static_version('deck_dom.js') }}"></script>
 <script src="/static/mermaid_init.js?v={{ static_version('mermaid_init.js') }}"></script>
 <script src="/static/quote_mark.js?v={{ static_version('quote_mark.js') }}"></script>
+<script src="/static/comment_card.js?v={{ static_version('comment_card.js') }}"></script>
 <script src="/static/files_panel.js?v={{ static_version('files_panel.js') }}"></script>
 <script src="/static/app.js?v={{ static_version('app.js') }}"></script>
 <script type="module">
