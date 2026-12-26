@@ -47,6 +47,11 @@
         </div>
         {% endif %}
     </nav>
+    {# DR-23: hides the Contents pane and shows it again.  The script runs here
+       rather than at the end of the page, so a pane the reader left hidden is
+       gone before the text is drawn. #}
+    <button id="nav-col-handle" class="nav-col-handle" type="button" title="Hide Contents" aria-label="Hide Contents" aria-controls="file-nav">&laquo;</button>
+    <script src="/static/contents_pane.js?v={{ static_version('contents_pane.js') }}"></script>
     <script id="files-data" type="application/json">
     {{ files | safe_tojson }}
     </script>

@@ -210,6 +210,9 @@ a.col-toggle-btn {
 body:not(:has(.file-nav .toc-section)) #nav-col-toggle {
     display: none;
 }
+body:not(:has(.file-nav .toc-section)) .nav-col-handle {
+    display: none;
+}
 
 /* Contents is the column's only section now, so it needs no divider. */
 .file-nav > .toc-section:first-child {
@@ -230,6 +233,25 @@ body:not(:has(.file-nav .toc-section)) #nav-col-toggle {
     position: sticky;
     top: 0;
 }
+
+/* DR-23: the handle on the pane's edge.  It is sticky like the pane, so it is
+ * in reach at any scroll position, and it stays when the pane is hidden. */
+.nav-col-handle {
+    position: sticky;
+    top: 0;
+    flex: none;
+    width: 1.25rem;
+    height: 3rem;
+    border: 1px solid var(--border);
+    border-left: none;
+    border-radius: 0 4px 4px 0;
+    background: var(--surface);
+    color: var(--accent);
+    font: inherit;
+    line-height: 1;
+    cursor: pointer;
+}
+.nav-col-handle:hover { background: var(--line-hover); }
 
 .file-nav-link {
     display: block;
@@ -833,6 +855,11 @@ mark.comment-quote {
         border-right: none;
         border-bottom: 1px solid var(--border);
         position: static;
+    }
+
+    /* A phone stacks the pane above the text, so it has no edge to hold. */
+    .nav-col-handle {
+        display: none;
     }
 
     /* Phones start with Contents closed; the Contents button opens it. */

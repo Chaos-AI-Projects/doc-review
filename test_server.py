@@ -494,6 +494,72 @@ class TestColumnToggles:
         assert 'class="col-toggles"' in resp.text
 
 
+class TestContentsPaneHandle:
+    """DR-23: a handle on the edge of the Contents pane hides it and shows it
+    again.  test_contents_pane.js covers what a click does."""
+
+    def _view(self, client, path="test.md"):
+        resp = client.get("/view?path=" + path)
+        assert resp.status_code == 200
+        return resp.text
+
+    def _rule(self, client, selector):
+        css = client.get("/static/style.css").text
+        m = re.search(r"(?m)^%s\s*\{([^}]*)\}" % re.escape(selector), css)
+        assert m, "no %s rule" % selector
+        return m.group(1)
+
+    def test_behaviour(self):
+        proc = subprocess.run(
+            ["node", str(Path(__file__).parent / "test_contents_pane.js")],
+            capture_output=True, text=True,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    def test_handle_stands_outside_the_pane_it_hides(self, client):
+        html = self._view(client)
+        nav_end = html.index("</nav>", html.index('id="file-nav"'))
+        handle = html.index('id="nav-col-handle"')
+        assert nav_end < handle < html.index('class="review-container"')
+
+    def test_state_applies_before_the_document_is_drawn(self, client):
+        """The script runs between the pane and the text, so a hidden pane does
+        not flash and shift the text on every page load."""
+        html = self._view(client)
+        script = html.index('<script src="/static/contents_pane.js?v=')
+        assert html.index('id="nav-col-handle"') < script
+        assert script < html.index('class="review-container"')
+        assert client.get("/static/contents_pane.js").status_code == 200
+
+    def test_only_one_script_works_the_pane(self, client):
+        """app.js used to listen on the header button.  A second listener would
+        undo every click, and the pane would never hide."""
+        src = client.get("/static/app.js").text
+        assert "nav-col-toggle" not in src
+        assert "fileNav.classList" not in src
+
+    def test_hidden_pane_leaves_the_layout(self, client):
+        assert re.search(r"display:\s*none", self._rule(client, ".file-nav.col-hidden"))
+
+    def test_handle_stays_on_screen_while_scrolling(self, client):
+        rule = self._rule(client, ".nav-col-handle")
+        assert re.search(r"position:\s*sticky", rule), rule
+        assert re.search(r"top:\s*0", rule), rule
+
+    def test_no_handle_without_headings(self, client):
+        rule = self._rule(
+            client, "body:not(:has(.file-nav .toc-section)) .nav-col-handle"
+        )
+        assert re.search(r"display:\s*none", rule), rule
+
+    def test_no_handle_on_a_phone(self, client):
+        css = client.get("/static/style.css").text
+        phone = css[css.index("@media (max-width: 768px)"):]
+        assert re.search(
+            r"(?m)^    \.nav-col-handle\s*\{\s*display:\s*none", phone
+        )
+
+
 class TestFileBrowserOffTheDocument:
     """DR-14 (Chaos picked option B plus a Files button): the left column keeps
     only Contents, the title row links the folder home, and the file tree and

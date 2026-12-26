@@ -14,35 +14,15 @@
     var quoteLogic = window.docReviewQuote;  // selection anchors (DR-7)
     var cards = window.docReviewCard;  // comment markup (DR-26)
 
-    /* The Files button and its panel live in static/files_panel.js (DR-14).
-     * On a phone the Contents column opens from its own button below. */
+    /* The Files button and its panel live in static/files_panel.js (DR-14),
+     * and hiding the Contents pane in static/contents_pane.js (DR-23). */
 
     var fileNav = document.getElementById("file-nav");
 
-    /* ── Column hide/show toggles ── */
+    /* ── Comments column hide/show toggle ── */
 
-    var navColToggle = document.getElementById("nav-col-toggle");
     var commentsColToggle = document.getElementById("comments-col-toggle");
     var commentSidebar = document.getElementById("sidebar");
-
-    // Desktop shows Contents and the button hides it.  Phones hide it in CSS
-    // and the button opens it (DR-14: the Files button used to do that).
-    // The width is read per click, so a rotated phone keeps a working button.
-    if (navColToggle && fileNav) {
-        var narrow = window.matchMedia("(max-width: 768px)");
-        var contentsShown = function () {
-            return narrow.matches ? fileNav.classList.contains("open")
-                : !fileNav.classList.contains("col-hidden");
-        };
-        navColToggle.classList.toggle("active", contentsShown());
-        navColToggle.addEventListener("click", function () {
-            fileNav.classList.toggle(narrow.matches ? "open" : "col-hidden");
-            navColToggle.classList.toggle("active", contentsShown());
-        });
-        narrow.addEventListener("change", function () {
-            navColToggle.classList.toggle("active", contentsShown());
-        });
-    }
 
     if (commentsColToggle && commentSidebar) {
         commentsColToggle.classList.add("active");

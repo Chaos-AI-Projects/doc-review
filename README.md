@@ -60,8 +60,11 @@ any file under it, listed or not, through the markdown renderer.
 
 The view is three columns on a desktop and stacked panels on a phone:
 
-- A **file navigator** with a filter box, a collapsible tree, and the current document's table of
-  contents.
+- The **Contents** pane, the current document's table of contents. The handle on its right edge hides
+  it and gives its width to the document. The **Contents** button in the header does the same. The
+  browser remembers the choice for the next page. A phone has no handle: the pane starts closed on
+  every page and the **Contents** button opens it. The file tree and its filter box open from the
+  **Files** button.
 - The **document**, one table row per markdown block, with the block's line range in the gutter.
   A block is a heading, paragraph, list, table, code fence, mermaid diagram or similar. Clicking one
   opens the comment form for it.
@@ -473,6 +476,7 @@ doc-review/
 │   ├── app.js         # Comment interaction + presentation mode
 │   ├── nav_logic.js   # Navigation, key mapping and fullscreen decisions,
 │   │                  # kept pure so they can be tested without a browser
+│   ├── contents_pane.js # Hides the Contents pane and remembers it
 │   ├── comment_card.js # Markup of a comment and of the detached section
 │   ├── mermaid_init.js # Mermaid container walk, shared by review and deck
 │   └── quote_mark.js  # Selection-anchored comments: match and highlight a quote
@@ -491,6 +495,7 @@ doc-review/
 ├── test_mermaid_init.js # Mermaid rendering tests (node)
 ├── test_quote_mark.js # Selection-anchor tests (node)
 ├── test_comment_card.js # Comment and detached-section markup tests (node)
+├── test_contents_pane.js # Contents pane hide and show tests (node)
 └── README.md          # This file
 ```
 
