@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """List a file's comments across all versions, placed as the web view places them.
 
-A comment that has a block_id is on that block, or detached when the block is
-gone (DR-26).  An older row's lines are followed through git blame.
+A comment is on the block it was written about, found by its text when the block
+was edited (DR-27), or detached when the text is gone (DR-26).
 
 CLI usage:
     python list_comments.py --file PATH [--repo PATH] [--db PATH]
@@ -75,85 +75,13 @@ def _enumerate_blob_ids(file_path: str, repo: str) -> dict[str, str | None]:
     return blob_map
 
 
-def _forward_map_lines(
-    repo: str,
-    rel_path: str,
-    commit: str,
-    line_start: int,
-    line_end: int,
-    head_sha: str,
-) -> tuple[int | None, int | None, str]:
-    """Forward-map a line range from an old commit to HEAD using git blame --reverse.
-
-    Returns (current_start, current_end, status).
-    status is 'mapped' on success, 'removed' if the lines no longer exist.
-    """
-    # Single blame call for the full range
-    result = _run_git(
-        repo,
-        "blame", "--reverse", "-p",
-        f"{commit}..HEAD",
-        f"-L{line_start},{line_end}",
-        "--", rel_path,
-    )
-    if result.returncode != 0 or not result.stdout.strip():
-        return None, None, "removed"
-
-    # Parse porcelain output — each blamed line starts with a header line:
-    #   <sha> <orig_line> <final_line> [<num_lines>]
-    # In --reverse mode:
-    #   sha = last commit where the line existed
-    #   orig_line = line number in HEAD (the END revision)
-    #   final_line = line number in the START revision (commit)
-    # If sha != HEAD, the line was deleted before HEAD.
-    mapped_lines = []
-    for output_line in result.stdout.split("\n"):
-        parts = output_line.split()
-        if len(parts) < 3:
-            continue
-        # Header lines start with a hex SHA (40 chars)
-        if len(parts[0]) != 40:
-            continue
-        try:
-            int(parts[1])
-            int(parts[2])
-        except ValueError:
-            continue
-
-        blame_sha = parts[0]
-        if blame_sha != head_sha:
-            # Line was deleted — last seen at blame_sha, not at HEAD
-            continue
-        mapped_lines.append(int(parts[1]))  # orig_line = line in HEAD
-
-    if not mapped_lines:
-        return None, None, "removed"
-
-    return min(mapped_lines), max(mapped_lines), "mapped"
-
-
-def _place_by_block(conn, target: Path, rows: list[dict], results: list[dict]) -> None:
-    """Overwrite the blame answer in *results* for each row with a block_id."""
-    anchored = [row for row in rows if row["block_id"]]
-    source = ""
-    blocks = []  # a deleted file holds no block, so all of its comments detach
-    if target.is_file():
-        source = target.read_text(encoding="utf-8", errors="replace")
-        blocks = _anchor_blocks(source, target)
-    _resolve_comment_blocks(conn, anchored, blocks, target, len(source.splitlines()))
-    placed = {row["id"]: row for row in anchored}
-    for entry in results:
-        row = placed.get(entry["id"])
-        if row is None:
-            continue
-        entry["current_line_start"] = row["line_start"]
-        entry["current_line_end"] = row["line_end"]
-        if row["detached"]:
-            entry["status"] = "detached"
-        elif row["line_start"] == entry["original_line_start"]:
-            entry["status"] = "current"
-        else:
-            entry["status"] = "mapped"
+def _status_of(row: dict, stored_line: int) -> str:
+    """How the comment got to where the listing puts it."""
+    if row["detached"]:
+        return "detached"
+    if row["edited"]:
+        return "edited"
+    return "current" if row["line_start"] == stored_line else "mapped"
 
 
 def collect_comments(
@@ -168,8 +96,8 @@ def collect_comments(
     - original_line_start, original_line_end: as stored in the DB
     - current_line_start, current_line_end: translated to current version (or None)
     - original_commit: short commit hash where the comment was anchored (or None)
-    - status: 'current', 'mapped', 'detached' (the comment's block is gone), or
-      'removed' (blame lost the line of a row that has no block_id)
+    - status: 'current', 'mapped' (its block moved), 'edited' (its block was
+      found by its old text) or 'detached' (its text is gone)
     - anchor_text: the source of the block it was written on, when recorded
     - file_id: the blob/hash the comment was stored against
     """
@@ -185,10 +113,6 @@ def collect_comments(
     wt_result = _run_git(repo, "hash-object", abs_file)
     current_blob = wt_result.stdout.strip() if wt_result.returncode == 0 else None
 
-    # Get HEAD sha once for all forward-map calls
-    head_result = _run_git(repo, "rev-parse", "HEAD")
-    head_sha = head_result.stdout.strip() if head_result.returncode == 0 else ""
-
     # Also get content-hash for current file
     current_content_hash = None
     if Path(abs_file).exists():
@@ -197,19 +121,34 @@ def collect_comments(
     conn = get_connection(db_path)
     init_db(conn)
 
+    # Resolved ones too, until all are placed: a reply is placed by its parent.
+    rows = list_comments_by_path(conn, rel_path)
+    seen_ids = {c["id"] for c in rows}
+    # Rows without a file_path are found by the version they were written on.
+    for blob_id in blob_map:
+        for c in list_comments(conn, blob_id):
+            if c["id"] not in seen_ids:
+                seen_ids.add(c["id"])
+                rows.append(c)
+    conn.close()
+
+    source = ""  # a deleted file holds no text, so its comments detach
+    target = Path(abs_file)
+    if target.is_file():
+        source = target.read_text(encoding="utf-8", errors="replace")
+    blocks = _anchor_blocks(source, target)
+    stored = {c["id"]: (c["line_start"], c["line_end"]) for c in rows}
+    _resolve_comment_blocks(rows, blocks, len(source.splitlines()))
+
     results = []
-    rows = []
-    seen_ids = set()
-
-    # Fast path: fetch comments that have file_path set (direct indexed query)
-    fast_path_comments = list_comments_by_path(conn, rel_path, include_resolved=include_resolved)
-    for c in fast_path_comments:
-        if c["id"] in seen_ids:
+    for c in rows:
+        if c["resolved"] and not include_resolved:
             continue
-        seen_ids.add(c["id"])
-        rows.append(c)
-
-        entry = {
+        line_start, line_end = stored[c["id"]]
+        commit = None
+        if c["file_id"] not in (current_blob, current_content_hash):
+            commit = blob_map.get(c["file_id"])
+        results.append({
             "id": c["id"],
             "file_id": c["file_id"],
             "author": c["author"],
@@ -220,107 +159,17 @@ def collect_comments(
             "parent_id": c["parent_id"],
             "quote": c["quote"],
             "anchor_text": c["anchor_text"],
-            "original_line_start": c["line_start"],
-            "original_line_end": c["line_end"],
-            "original_commit": None,
-            "current_line_start": None,
-            "current_line_end": None,
-            "status": "current",
-        }
-
-        # Check if this comment is on the current blob
-        is_current = (c["file_id"] == current_blob or c["file_id"] == current_content_hash)
-
-        if is_current:
-            entry["current_line_start"] = c["line_start"]
-            entry["current_line_end"] = c["line_end"]
-            entry["status"] = "current"
-        else:
-            # Comment is on an older version — need line translation
-            commit_for_blob = blob_map.get(c["file_id"])
-            if commit_for_blob is not None:
-                entry["original_commit"] = commit_for_blob[:8]
-                cur_start, cur_end, status = _forward_map_lines(
-                    repo, rel_path, commit_for_blob, c["line_start"], c["line_end"],
-                    head_sha,
-                )
-                entry["current_line_start"] = cur_start
-                entry["current_line_end"] = cur_end
-                entry["status"] = status
-            else:
-                # Blob not in history (e.g. content-hash only)
-                entry["current_line_start"] = c["line_start"]
-                entry["current_line_end"] = c["line_end"]
-                entry["status"] = "current"
-
-        results.append(entry)
-
-    # Fallback: blob-enumeration walk for legacy rows (file_path IS NULL)
-    for blob_id, commit in blob_map.items():
-        comments = list_comments(conn, blob_id, include_resolved=include_resolved)
-        for c in comments:
-            if c["id"] in seen_ids:
-                continue
-            seen_ids.add(c["id"])
-            rows.append(c)
-
-            entry = {
-                "id": c["id"],
-                "file_id": c["file_id"],
-                "author": c["author"],
-                "body": c["body"],
-                "resolved": c["resolved"],
-                "created_at": c["created_at"],
-                "updated_at": c["updated_at"],
-                "parent_id": c["parent_id"],
-                "quote": c["quote"],
-                "anchor_text": c["anchor_text"],
-                "original_line_start": c["line_start"],
-                "original_line_end": c["line_end"],
-                "original_commit": None,
-                "current_line_start": None,
-                "current_line_end": None,
-                "status": "current",
-            }
-
-            is_current = (blob_id == current_blob or blob_id == current_content_hash)
-
-            if is_current and commit is None:
-                # Comment is on the current version — no translation needed
-                entry["current_line_start"] = c["line_start"]
-                entry["current_line_end"] = c["line_end"]
-                entry["status"] = "current"
-            elif commit is not None:
-                # Comment is on an older version — forward-map via git blame
-                entry["original_commit"] = commit[:8]
-                if blob_id == current_blob:
-                    # The blob matches current content but has a commit —
-                    # no translation needed
-                    entry["current_line_start"] = c["line_start"]
-                    entry["current_line_end"] = c["line_end"]
-                    entry["status"] = "current"
-                else:
-                    cur_start, cur_end, status = _forward_map_lines(
-                        repo, rel_path, commit, c["line_start"], c["line_end"],
-                        head_sha,
-                    )
-                    entry["current_line_start"] = cur_start
-                    entry["current_line_end"] = cur_end
-                    entry["status"] = status
-            else:
-                # Content-hash only (untracked), treat as current
-                entry["current_line_start"] = c["line_start"]
-                entry["current_line_end"] = c["line_end"]
-                entry["status"] = "current"
-
-            results.append(entry)
-
-    _place_by_block(conn, Path(abs_file), rows, results)
-    conn.close()
+            "original_line_start": line_start,
+            "original_line_end": line_end,
+            "original_commit": commit[:8] if commit else None,
+            "current_line_start": c["line_start"],
+            "current_line_end": c["line_end"],
+            "status": _status_of(c, line_start),
+        })
 
     # Sort by current line (comments on no line at the end)
     results.sort(key=lambda x: (
-        x["status"] in ("removed", "detached"),
+        x["status"] == "detached",
         x["current_line_start"] or 0,
         x["id"],
     ))
@@ -337,9 +186,7 @@ def format_text(results: list[dict], file_path: str) -> str:
     current_group = None
 
     for c in results:
-        if c["status"] == "removed":
-            loc = "REMOVED (line deleted)"
-        elif c["status"] == "detached":
+        if c["status"] == "detached":
             loc = "DETACHED (text not in the file)"
         else:
             if c["current_line_start"] == c["current_line_end"]:
@@ -359,9 +206,10 @@ def format_text(results: list[dict], file_path: str) -> str:
             else:
                 origin = f" (was L{c['original_line_start']}-{c['original_line_end']} @ {c['original_commit']})"
 
+        edited_tag = " [EDITED]" if c["status"] == "edited" else ""
         resolved_tag = " [RESOLVED]" if c["resolved"] else ""
-        lines.append(f"  #{c['id']} by {c['author']}{resolved_tag}{origin}")
-        if c["status"] == "detached" and c["anchor_text"]:
+        lines.append(f"  #{c['id']} by {c['author']}{edited_tag}{resolved_tag}{origin}")
+        if c["status"] in ("detached", "edited") and c["anchor_text"]:
             for text_line in c["anchor_text"].split("\n"):
                 lines.append(f"    | {text_line}")
         if c.get("quote"):

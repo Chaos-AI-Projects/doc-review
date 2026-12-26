@@ -86,6 +86,13 @@ has("a detached card keeps author and time", html,
 has("a detached card can be answered", html,
     '<button type="button" class="reply-btn" data-comment-id="7">Reply</button>');
 
+html = card.commentCardHtml(comment({ edited: true, anchor_text: "old <b>" }), "a.md");
+has("an edited card says so", html, '<span class="edited-badge">edited</span>');
+has("an edited card shows the old text", html, '<pre class="anchor-text">old &lt;b&gt;</pre>');
+has("an edited card keeps its line", html, "L5 &middot; ");
+lacks("an unedited card has no badge",
+    card.commentCardHtml(comment({ edited: false }), "a.md"), "edited-badge");
+
 // ── The section ──
 
 assert("nothing detached, no section", card.detachedSectionHtml([], "a.md"), "");

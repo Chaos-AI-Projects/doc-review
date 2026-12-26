@@ -935,7 +935,7 @@ class TestCacheControl:
         assert "no-store" in resp.headers.get("cache-control", "")
 
 
-# ── Anchor migration via git blame (#406) ───────────────────────────────
+# ── Git-backed documents (#406) ───────────────────────────────
 
 GIT_DOC = "# Title\n\npara one\n\npara two\n\npara three\n"
 # Line numbers:  1 '# Title', 2 '', 3 'para one', 4 '', 5 'para two',
@@ -1031,43 +1031,6 @@ class TestGitPathspecs:
             "an untracked file must not report a clean HEAD"
         )
 
-    def test_a_dirty_file_named_like_an_option_is_still_reported_dirty(self, tmp_path):
-        """The same `--` fix at the other call site, which needs a different shape.
-
-        Repeating the test above against `_is_tracked_and_dirty()` would be
-        vacuous: `-x.md` parses as `-x .md`, so `--error-unmatch` is left with no
-        pathspec and exits 0 — but *this* function's `diff` call keeps its own
-        `--`, so it answers correctly anyway and the missing one never shows.
-        Measured on all three git states, `-x.md` gives the same answer with and
-        without it.
-
-        What does move is a name git rejects as an **unknown option** (`--foo.md`),
-        on a file that is **tracked and dirty**: `ls-files` exits non-zero, the
-        guard reads that as "not tracked", and True becomes False.  Note this is
-        the opposite state from the sibling test above — there the bug shows on an
-        untracked file, here only on a tracked one.
-
-        False is the unsafe direction.  It is what lets `_resolve_comment_blocks()`
-        write a block id from a line the blame migration has not corrected, which
-        this gate exists to prevent and which no later view can undo.
-        """
-        from server import _is_tracked_and_dirty
-
-        odd = tmp_path / "--foo.md"
-        odd.write_text("original\n")
-        _git(tmp_path, "init", "-q")
-        _git(tmp_path, "config", "user.email", "test@example.com")
-        _git(tmp_path, "config", "user.name", "Test")
-        _git(tmp_path, "add", "--", "--foo.md")
-        _git(tmp_path, "commit", "-qm", "commit an option-shaped filename")
-        odd.write_text("original\nuncommitted edit\n")
-
-        assert _is_tracked_and_dirty(odd) is True, (
-            "a tracked file with uncommitted changes is dirty whatever it is "
-            "called; reading its name as a git option loses the tracked check"
-        )
-
-
 def _silence_git(monkeypatch, *, when, raising):
     """Make exactly the git calls matching *when* fail, leaving the rest real.
 
@@ -1086,24 +1049,14 @@ def _silence_git(monkeypatch, *, when, raising):
     name promising the unanswered one — green, and exercising none of what it
     claims.
 
-    No test below can be fooled by a *wholly inert* `when=`, though not all by
-    the same means: all but one assert a value that differs from git's
-    un-silenced answer — usually after recording that answer in an opening
-    pre-check — so leaving git entirely alone fails them.  The exception is
-    `test_an_unanswered_diff_does_not_make_a_clean_file_dirty`, whose value is
-    `False` whether or not anything was silenced; an inert `when=` gets past
-    its assertion and is stopped by its argv check.  A *misdirected* `when=`,
-    pointed at some other real call, is a
-    narrower question and the answer depends on the guard.  The three tests
-    over a guard that issues one git call (`_git_is_tracked()`,
-    `_git_has_head()`, `_git_matches_head()`) are safe for free: misdirect them
-    and the single call under test answers normally, which is not the value
-    they assert.  The chained guards have no such luck —
-    `_git_head_if_clean()` returns `None` at each of its three links and
-    `_is_tracked_and_dirty()` returns `False` at each of its own, so silencing
-    any link of either satisfies a test that reads only the guard's answer.
-    The three tests over those two therefore name the command they meant to
-    take away, against the argv recorded here, rather than counting the calls.
+    Each test below asserts a value that differs from git's un-silenced answer,
+    after recording that answer in an opening pre-check, so an inert `when=`
+    fails it.  A *misdirected* `when=` is caught too for a guard that issues one
+    git call (`_git_is_tracked()`, `_git_matches_head()`): the call under test
+    then answers normally.  `_git_head_if_clean()` returns `None` at each of its
+    three links, so silencing any of them satisfies a test that reads only its
+    answer.  The tests over it therefore name the command they meant to take
+    away, against the argv recorded here.
     """
     import server
 
@@ -1174,12 +1127,9 @@ class TestGitGaveNoAnswer:
 
         `False` is a claim git made — "I compared them, they differ".  `None`
         is the absence of one.  Collapsing the two is the tempting mapping (it
-        keeps the return type a plain bool) and it is wrong in both directions:
-        `_git_head_if_clean()` reads False and None alike as "no anchor", but
-        `_is_tracked_and_dirty()` tests `is False` specifically, so a timeout
-        arriving as False would make an unanswered file *dirty* on the backfill
-        path.  Asserting `is None` rather than a falsy check is what keeps the
-        two distinguishable.
+        keeps the return type a plain bool) and it is wrong: a caller could then
+        not tell a timeout from an edit.  Asserting `is None` rather than a falsy
+        check is what keeps the two distinguishable.
         """
         from server import _git_matches_head
 
@@ -1193,45 +1143,6 @@ class TestGitGaveNoAnswer:
         )
 
         assert _git_matches_head(target) is None
-
-    def test_an_unanswered_diff_does_not_make_a_clean_file_dirty(
-        self, monkeypatch, git_source_dir
-    ):
-        """The other side of the same `None`, at the other caller.
-
-        `_is_tracked_and_dirty()` gates the block-id backfill: dirty means "a
-        reverse-blame correction is still owed, do not freeze this line into a
-        permanent id yet".  Only an explicit "git says this differs" earns that,
-        which is why the mapping is `is False` and not `not ...`.  A timeout
-        answers no, and no correction is owed for evidence that never existed.
-
-        Alone among its siblings this test cannot open by contrasting git's
-        un-silenced answer with the expected silenced one, because here they
-        are the same value: a clean tracked file is not dirty either way, and
-        `False` is the whole vocabulary this guard has for both.  That costs
-        the test its evidence that the diff went unanswered, so it takes that
-        evidence from the harness directly instead — without the check below,
-        a `when=` that silences no git call, *or one that silences the wrong
-        one*, leaves this passing on a diff git answered normally, asserting
-        nothing about the timeout in its name.  Naming the command is what
-        separates those: `when=("ls-files",)` also fills `silenced`, but it
-        stops the guard at its opening tracked check, which returns False on
-        its own without the diff ever being reached.
-        """
-        from server import _is_tracked_and_dirty
-
-        target = Path(git_source_dir) / "doc.md"
-
-        silenced = _silence_git(
-            monkeypatch,
-            when=("diff", "--quiet"),
-            raising=subprocess.TimeoutExpired(cmd="git diff", timeout=5),
-        )
-
-        assert _is_tracked_and_dirty(target) is False
-        assert any(c[3:5] == ["diff", "--quiet"] for c in silenced), (
-            "harness did not silence `diff --quiet`; the `False` above is git's, not the timeout's"
-        )
 
     def test_a_missing_git_is_not_read_as_tracking_the_file(
         self, monkeypatch, git_source_dir
@@ -1257,30 +1168,6 @@ class TestGitGaveNoAnswer:
         )
 
         assert _git_is_tracked(target) is False
-
-    def test_a_missing_git_is_not_read_as_the_repo_having_commits(
-        self, monkeypatch, git_source_dir
-    ):
-        """Same mapping, and it must stay a *separate* test from the one above.
-
-        `_git_has_head()` exists to tell an empty repo from a real one, because
-        `diff HEAD` fails in an empty repo for a reason that has nothing to do
-        with the file.  Both guards read "cannot answer" as False, but they are
-        two independent expressions and a mutation to either survives a test
-        that only exercises the other.
-        """
-        from server import _git_has_head
-
-        target = Path(git_source_dir) / "doc.md"
-        assert _git_has_head(target) is True, "repo has a commit"
-
-        _silence_git(
-            monkeypatch,
-            when=("rev-parse", "--verify"),
-            raising=FileNotFoundError(2, "No such file or directory: 'git'"),
-        )
-
-        assert _git_has_head(target) is False
 
     def test_an_unanswered_rev_parse_does_not_anchor_to_an_empty_sha(
         self, monkeypatch, git_source_dir
@@ -1315,76 +1202,6 @@ class TestGitGaveNoAnswer:
         )
 
 
-class TestGitGuardsStayDistinct:
-    """`_is_tracked_and_dirty()` is not the negation of `_git_head_if_clean()`.
-
-    The two share their plumbing — the `ls-files --error-unmatch --` tracked
-    check, the `diff --quiet HEAD --` comparison, the timeout handling — which
-    makes collapsing one into the other look like a tidy simplification.  It is
-    not: they answer different questions, and the cases below are the ones where
-    the answers come apart.  Both would pass vacuously if the guards agreed
-    everywhere, so each asserts the *pair*.
-    """
-
-    def test_an_untracked_file_has_no_clean_head_and_is_not_dirty(self, tmp_path):
-        """No git behind the file at all — falsy from both, but not the same answer.
-
-        `_git_head_if_clean()` says None because there is no commit to anchor to.
-        `_is_tracked_and_dirty()` must say False, and the distinction is what the
-        backfill gate rides on: dirty means "a reverse-blame correction is still
-        owed to this line, do not freeze it into a block id", and an untracked
-        file is never owed one.  Answering True here would stall the backfill
-        forever on files git will never have an opinion about.
-        """
-        from server import _git_head_if_clean, _is_tracked_and_dirty
-
-        _git(tmp_path, "init", "-q")
-        _git(tmp_path, "config", "user.email", "test@example.com")
-        _git(tmp_path, "config", "user.name", "Test")
-        (tmp_path / "committed.md").write_text("committed\n")
-        _git(tmp_path, "add", "--", "committed.md")
-        _git(tmp_path, "commit", "-qm", "give the repo a HEAD")
-
-        stranger = tmp_path / "stranger.md"
-        stranger.write_text("git has never seen this\n")
-
-        assert _git_head_if_clean(stranger) is None, (
-            "an untracked file cannot report a clean HEAD"
-        )
-        assert _is_tracked_and_dirty(stranger) is False, (
-            "an untracked file is not dirty; it is outside git's opinion "
-            "entirely, and no blame migration will ever correct its lines"
-        )
-
-    def test_a_repo_with_no_commits_has_no_clean_head_and_nothing_dirty(
-        self, tmp_path
-    ):
-        """A tracked file in a repo with no HEAD: `diff HEAD` cannot even run.
-
-        `git diff --quiet HEAD -- f` exits non-zero here because HEAD does not
-        resolve, not because the file differs from anything.  Reading that exit
-        code as "dirty" is the mistake `_is_tracked_and_dirty()`'s extra
-        `rev-parse --verify HEAD` exists to prevent, so the pair is asserted
-        against a repo that has staged a file and never committed it.
-        """
-        from server import _git_head_if_clean, _is_tracked_and_dirty
-
-        _git(tmp_path, "init", "-q")
-        _git(tmp_path, "config", "user.email", "test@example.com")
-        _git(tmp_path, "config", "user.name", "Test")
-        staged = tmp_path / "staged.md"
-        staged.write_text("staged, never committed\n")
-        _git(tmp_path, "add", "--", "staged.md")
-
-        assert _git_head_if_clean(staged) is None, (
-            "there is no HEAD to be clean against"
-        )
-        assert _is_tracked_and_dirty(staged) is False, (
-            "a repo with no commits has nothing for the blame migration to "
-            "arrive from, so its files must not be held back as dirty"
-        )
-
-
 class TestGuardsSurviveNonUtf8Names:
     """The git calls that *do* go through `_git_run()`, and its `errors="replace"`.
 
@@ -1405,9 +1222,9 @@ class TestGuardsSurviveNonUtf8Names:
         inside the guard, so it escapes as a 500 on a plain page view rather
         than as the "no git evidence" answer the guard is supposed to give.
 
-        Both guards must return their falsy answer instead of raising.
+        The guard must return its falsy answer instead of raising.
         """
-        from server import _git_head_if_clean, _is_tracked_and_dirty
+        from server import _git_head_if_clean
 
         odd = tmp_path / os.fsdecode(b"bad\xff.md")
         odd.write_bytes(b"git will never decode my name\n")
@@ -1416,28 +1233,20 @@ class TestGuardsSurviveNonUtf8Names:
         _git(tmp_path, "config", "user.name", "Test")
 
         assert _git_head_if_clean(odd) is None
-        assert _is_tracked_and_dirty(odd) is False
 
 
 class TestBlameSurvivesNonUtf8Content:
-    """The two git calls that do not go through `_git_run()` decode blame output.
+    """`/api/blame` decodes git's output, and does not go through `_git_run()`.
 
-    `_blame_surviving_lines()` and the `/api/blame` route run git themselves —
-    they carry 10s and 15s timeouts against `_git_run()`'s hardcoded 5s, so they
-    were left out of the shared runner rather than folded into it.  That also
-    left them out of its `errors="replace"`.
+    It runs git itself, with a 15s timeout against `_git_run()`'s hardcoded 5s,
+    which also leaves it out of the shared `errors="replace"`.
 
-    Unlike the guards, these do not merely echo a pathspec back: `blame
+    Unlike the guards, it does not merely echo a pathspec back: `blame
     --porcelain` prints **the file's own content**, so an ordinary ASCII
-    filename is enough to break them.  One stray byte anywhere in a tracked
-    `.md` — a latin-1 dash pasted from a mail client, a truncated multi-byte
-    sequence — and strict decoding raises inside `subprocess.run`, before either
-    caller can apply its own error handling.
-
-    That byte is otherwise harmless: every other reader on the view path takes
-    the source with `errors="replace"`, so the page renders it as U+FFFD and
-    carries on.  These two are the last strict decoders left, which is what
-    turns a cosmetic byte into a 500.
+    filename is enough to break it.  One stray byte anywhere in a tracked `.md`,
+    such as a latin-1 dash pasted from a mail client, and strict decoding raises
+    inside `subprocess.run`, before the route can apply its own error handling.
+    Every other reader on the view path renders that byte as U+FFFD.
     """
 
     BAD_DOC = b"# Title\n\npara one\n\npara two\n\nsigned \xff Ren\xe9\n"
@@ -1457,29 +1266,6 @@ class TestBlameSurvivesNonUtf8Content:
         _git(tmp_path, "commit", "-qm", "insert a preamble")
         head = _git(tmp_path, "rev-parse", "HEAD")
         return tmp_path / "doc.md", anchor, head
-
-    def test_reverse_blame_answers_instead_of_raising(self, tmp_path):
-        """`_blame_surviving_lines()` must report the move, not die reading it.
-
-        Its docstring promises the surviving line numbers, or None when blame
-        failed — a caller relying on that None leaves the stored anchor alone.
-        A `UnicodeDecodeError` is neither: it escapes the function entirely and
-        takes the whole page render with it, on the backfill path, for a comment
-        the file itself displays fine.
-
-        Asserting the migrated numbers rather than "did not raise" keeps the
-        test honest: swallowing the decode into a blanket None would satisfy the
-        weaker claim while silently freezing every anchor in the file.
-        """
-        from server import _blame_surviving_lines
-
-        doc, anchor, head = self._repo(tmp_path)
-
-        # Lines 5..7 at the anchor are 'para two', '', 'signed \xff René'; the
-        # preamble pushes them to 7..9.  The range has to cover the bad byte —
-        # `-L` bounds which lines blame prints, so a byte outside it is never
-        # decoded and the test would pass against the unfixed code.
-        assert _blame_surviving_lines(doc, anchor, head, 5, 7) == [7, 8, 9]
 
     def test_the_blame_route_answers_instead_of_returning_500(self, tmp_path):
         """`GET /api/blame` on such a file must serve the blame, not fail.
@@ -1546,112 +1332,6 @@ class TestAnchorCommitOnCreate:
         ).fetchone()
         conn.close()
         assert row is not None
-        assert row["anchor_commit"] is None
-
-
-class TestAnchorMigration:
-    """Comment anchors follow the text across committed edits via reverse blame (#406)."""
-
-    def test_shift_migrates_single_line_anchor(self, git_client, git_source_dir):
-        """Insert lines above the range + commit → anchor moves with the text
-        and the DB row is updated (blame runs once per edit)."""
-        _post_comment(git_client, git_source_dir, 5, 5, "on para two")
-        md = Path(git_source_dir) / "doc.md"
-        md.write_text("intro\n\n" + GIT_DOC)  # para two shifts 5 → 7
-        _git(git_source_dir, "commit", "-qam", "prepend intro")
-        new_head = _git(git_source_dir, "rev-parse", "HEAD")
-
-        resp = git_client.get("/view?path=doc.md")
-        assert resp.status_code == 200
-
-        # Rendered view anchors the comment to the shifted block.
-        data = _comments_data(resp.text)
-        block_comments = data.get("7", [])
-        bodies = [c["body"] for c in block_comments]
-        assert "on para two" in bodies, f"comment not on block 7: {data}"
-
-        # DB row was migrated and re-anchored at the new HEAD.
-        row = _db_comment(git_source_dir, "on para two")
-        assert row["line_start"] == 7
-        assert row["line_end"] == 7
-        assert row["anchor_commit"] == new_head
-
-    def test_shift_migrates_multiline_range(self, git_client, git_source_dir):
-        """A multi-line range maps to [min, max] of the surviving lines."""
-        _post_comment(git_client, git_source_dir, 3, 5, "range comment")
-        md = Path(git_source_dir) / "doc.md"
-        md.write_text("intro\n\n" + GIT_DOC)  # 3..5 shifts to 5..7
-        _git(git_source_dir, "commit", "-qam", "prepend intro")
-
-        resp = git_client.get("/view?path=doc.md")
-        assert resp.status_code == 200
-
-        row = _db_comment(git_source_dir, "range comment")
-        assert row["line_start"] == 5
-        assert row["line_end"] == 7
-        assert row["anchor_commit"] == _git(git_source_dir, "rev-parse", "HEAD")
-
-    def test_range_deleted_clamps_but_stays_visible(
-        self, git_client, git_source_dir
-    ):
-        """Deleting the commented range clamps the stored anchor to the current
-        file length; the comment remains visible, as a detached one (DR-26)."""
-        _post_comment(git_client, git_source_dir, 7, 7, "on para three")
-        md = Path(git_source_dir) / "doc.md"
-        md.write_text("# Title\n\npara one\n\npara two\n")  # 5 lines, para three gone
-        _git(git_source_dir, "commit", "-qam", "drop para three")
-        new_head = _git(git_source_dir, "rev-parse", "HEAD")
-
-        resp = git_client.get("/view?path=doc.md")
-        assert resp.status_code == 200
-
-        listed = git_client.get("/api/source?path=doc.md").json()["detached_comments"]
-        assert [c["body"] for c in listed] == ["on para three"]
-
-        row = _db_comment(git_source_dir, "on para three")
-        assert row["line_start"] == 5
-        assert row["line_end"] == 5
-        assert row["anchor_commit"] == new_head
-
-    def test_dirty_tree_skips_migration(self, git_client, git_source_dir):
-        """Uncommitted edits to the file must not touch stored anchors."""
-        _post_comment(git_client, git_source_dir, 5, 5, "dirty-view comment")
-        old_head = _git(git_source_dir, "rev-parse", "HEAD")
-        md = Path(git_source_dir) / "doc.md"
-        md.write_text("intro\n\n" + GIT_DOC)  # NOT committed
-
-        resp = git_client.get("/view?path=doc.md")
-        assert resp.status_code == 200
-
-        row = _db_comment(git_source_dir, "dirty-view comment")
-        assert row["line_start"] == 5
-        assert row["line_end"] == 5
-        assert row["anchor_commit"] == old_head
-
-    def test_legacy_null_anchor_untouched(self, git_client, git_source_dir):
-        """Rows with anchor_commit NULL are served as-is and never auto-adopt
-        a commit."""
-        from db import create_comment, get_connection, init_db
-
-        conn = get_connection(Path(git_source_dir) / "test_comments.db")
-        init_db(conn)
-        create_comment(
-            conn, file_id="legacyfid", line_start=5, line_end=5,
-            author="old-timer", body="legacy comment", file_path="doc.md",
-        )
-        conn.close()
-
-        md = Path(git_source_dir) / "doc.md"
-        md.write_text("intro\n\n" + GIT_DOC)
-        _git(git_source_dir, "commit", "-qam", "prepend intro")
-
-        resp = git_client.get("/view?path=doc.md")
-        assert resp.status_code == 200
-        assert "legacy comment" in resp.text
-
-        row = _db_comment(git_source_dir, "legacy comment")
-        assert row["line_start"] == 5
-        assert row["line_end"] == 5
         assert row["anchor_commit"] is None
 
 
@@ -2418,36 +2098,6 @@ class TestApiSource:
         }
         # JSON round-trip normalises int block keys to strings.
         assert _api_source(client).json() == json.loads(json.dumps(expected))
-
-
-class TestApiSourceAnchorParity:
-    """/api/source performs the same anchor re-migration as /view (#406/#447)."""
-
-    def test_migrates_anchors_like_view(self, git_client, git_source_dir):
-        _post_comment(git_client, git_source_dir, 5, 5, "on para two")
-        md = Path(git_source_dir) / "doc.md"
-        md.write_text("intro\n\n" + GIT_DOC)  # para two shifts 5 → 7
-        _git(git_source_dir, "commit", "-qam", "prepend intro")
-        new_head = _git(git_source_dir, "rev-parse", "HEAD")
-
-        data = git_client.get("/api/source?path=doc.md").json()
-        bodies = [c["body"] for c in data["comments_by_block"].get("7", [])]
-        assert "on para two" in bodies, f"not re-anchored: {data['comments_by_block']}"
-
-        row = _db_comment(git_source_dir, "on para two")
-        assert (row["line_start"], row["line_end"]) == (7, 7)
-        assert row["anchor_commit"] == new_head
-
-    def test_dirty_tree_skips_migration(self, git_client, git_source_dir):
-        _post_comment(git_client, git_source_dir, 5, 5, "dirty api comment")
-        old_head = _git(git_source_dir, "rev-parse", "HEAD")
-        (Path(git_source_dir) / "doc.md").write_text("intro\n\n" + GIT_DOC)
-
-        assert git_client.get("/api/source?path=doc.md").status_code == 200
-
-        row = _db_comment(git_source_dir, "dirty api comment")
-        assert (row["line_start"], row["line_end"]) == (5, 5)
-        assert row["anchor_commit"] == old_head
 
 
 class TestSpaClientNavigation:
@@ -4580,18 +4230,6 @@ class TestBlockIdResolution:
         conn.close()
         assert (row["line_start"], row["line_end"]) == (5, 7)
 
-    def test_a_row_given_its_block_id_on_read_learns_its_offset(self, anchored):
-        """L4 is the second line of the block that starts on L3."""
-        from db import get_comment, get_connection
-
-        anchored["doc"].write_text("# Title\n\none\ntwo\nthree\n")
-        row = _insert_row(anchored, body="old row", block_id=None, line=4)
-        anchored["client"].get("/api/comments?path=doc.md")
-        conn = get_connection(anchored["db"])
-        stored = get_comment(conn, row["id"])
-        conn.close()
-        assert stored["block_offset"] == 1
-
     def test_a_row_without_a_block_id_never_names_a_line_the_file_lost(self, anchored):
         """A stale line outlives the file that was long enough for it (#468).
 
@@ -4607,7 +4245,6 @@ class TestBlockIdResolution:
         for comment in (_find(payload, row["id"]), api):
             assert (comment["line_start"], comment["line_end"]) == (3, 3)
             assert comment["detached"] is False
-
 
 
     def test_a_legacy_row_is_clamped_even_though_it_is_not_detached(self, anchored):
@@ -4737,14 +4374,10 @@ class TestBlockIdResolution:
     def test_an_offset_that_names_no_line_in_the_block_keeps_the_stored_line(
         self, anchored
     ):
-        """Blame is evidence, the offset is an estimate — evidence wins.
+        """An offset that names no line of the matched block is not trusted.
 
-        An offset that resolves to no line of the matched block cannot be
-        trusted to sub-block precision: it was written under a different
-        convention, or against an interior that has since changed.  Placing it
-        anyway (by clamping to the file, as the first cut did) overrides a
-        stored line the blame migration may well have got right, and reports the
-        result as attached.  The stored line stands instead.
+        It was written under a different convention.  Clamping it into range
+        would report a guess as the place, so the stored line stands instead.
         """
         import sqlite3
 
@@ -4799,7 +4432,7 @@ class TestBlockIdResolution:
         assert _find(second, created["id"])["block_id"] == created["block_id"]
 
 
-class TestLegacyRowsAndBackfill:
+class TestLegacyRows:
     def _legacy(self, anchored, *, line_start=5, line_end=5):
         from db import create_comment, get_connection, init_db
 
@@ -4826,40 +4459,6 @@ class TestLegacyRowsAndBackfill:
         assert _group_of(payload, row["id"]) == 5
         assert _find(payload, row["id"])["detached"] is False
 
-    def test_legacy_row_is_backfilled_once(self, anchored):
-        from db import get_comment, get_connection
-        from server import build_view_payload
-
-        row = self._legacy(anchored)
-        build_view_payload("doc.md")
-
-        conn = get_connection(anchored["db"])
-        stored = get_comment(conn, row["id"])
-        conn.close()
-        assert stored["block_id"] == _block_id_of(DOC_465, 5)
-        assert stored["updated_at"] == row["updated_at"]
-
-        # Backfilled rows then follow their block like any other comment.
-        anchored["doc"].write_text("preamble line\n\n" + DOC_465)
-        payload = build_view_payload("doc.md")
-        assert _group_of(payload, row["id"]) == 7
-
-    def test_legacy_row_past_end_of_file_is_not_backfilled(self, anchored):
-        """No block contains the line, so there is no id to learn."""
-        from db import get_comment, get_connection
-        from server import build_view_payload
-
-        row = self._legacy(anchored, line_start=400, line_end=400)
-        payload = build_view_payload("doc.md")
-        comment = _find(payload, row["id"])
-        assert comment is not None
-        assert comment["detached"] is False, "it lost no text; it never named any"
-        assert _group_of(payload, row["id"]) == 7
-
-        conn = get_connection(anchored["db"])
-        assert get_comment(conn, row["id"])["block_id"] is None
-        conn.close()
-
     def test_comment_between_blocks_is_not_lost(self, anchored):
         """Line 4 is the blank line separating two blocks."""
         from server import build_view_payload
@@ -4870,14 +4469,10 @@ class TestLegacyRowsAndBackfill:
         assert _group_of(payload, row["id"]) in starts
 
 
-class TestBlockIdWithBlameMigration:
-    """The two anchors must not both be applied to the same displacement.
+class TestCommittedMoves:
+    """A committed edit moves a comment exactly as an uncommitted one does.
 
-    `_migrate_comment_anchors()` *persists* a moved `line_start`, so by the time
-    the block-id step runs the stored range has already travelled.  Positioning
-    the comment by adding the block's displacement on top of that counts the
-    move twice.  Every other range test uses the non-git `anchored` fixture,
-    where blame is a no-op and the double count cannot appear.
+    Every other range test uses the non-git `anchored` fixture.
     """
 
     def _post(self, git_client, git_source_dir, line_start, line_end):
@@ -4935,18 +4530,13 @@ class TestBlockIdWithBlameMigration:
         assert comment["line_end"] <= len(source), "the range ran past the file"
         assert source[comment["line_start"] - 1] == "para two"
 
-    def test_the_block_step_does_not_override_a_correct_blame_answer(
+    def test_a_committed_blank_run_collapse_keeps_the_line(
         self, git_client, git_source_dir
     ):
-        """A committed blank-run collapse: blame gets it right, #465 must agree.
+        """The offset is counted in normalized lines, so squeezing blanks is safe.
 
-        The whole failure mode is the block step asserting authority over a
-        position it computed less accurately than the mechanism it overrode.
-        Here blame followed the real text through a real commit and landed on
-        'b = 2'; a raw in-block offset pointed at the unrelated tail paragraph
-        instead — outside the very block the comment is grouped under, and not
-        flagged detached.  That was a regression against master, which reports
-        the blame answer because it has no block step at all.
+        A raw in-block offset would point at the unrelated tail paragraph,
+        outside the very block the comment is grouped under.
         """
         from server import build_view_payload
 
@@ -4965,252 +4555,9 @@ class TestBlockIdWithBlameMigration:
         payload = build_view_payload("doc.md")
         comment = _find(payload, created["id"])
         source = payload["source"].splitlines()
-        assert source[comment["line_start"] - 1] == "b = 2", (
-            "the block step overrode the line blame had already got right"
-        )
+        assert source[comment["line_start"] - 1] == "b = 2"
         assert _group_of(payload, created["id"]) == 3
         assert comment["line_start"] <= 7, "reported outside its own group"
-
-
-class TestBackfillOnDirtyTree:
-    """Backfill must not cement an anchor the blame migration has not corrected.
-
-    On a dirty tracked file `_migrate_comment_anchors()` deliberately does
-    nothing, so a legacy row's stored line is whatever it was before the
-    uncommitted edit — quite possibly pointing at someone else's text.  Writing
-    a block_id from that line is permanent: a block-id hit outranks blame from
-    then on, so the later clean view that *could* have fixed it never gets the
-    chance.  The served root is dirty for most of an editing session, which is
-    the whole premise of #465.
-    """
-
-    def _legacy_row(self, git_source_dir, *, line_start, line_end, anchor_commit=None):
-        """A row with no block_id: pre-#465, optionally #406-era (anchored)."""
-        from db import create_comment, get_connection, init_db
-        from file_id import derive_file_id
-
-        conn = get_connection(Path(git_source_dir) / "test_comments.db")
-        init_db(conn)
-        row = create_comment(
-            conn,
-            file_id=derive_file_id(str(Path(git_source_dir) / "doc.md")),
-            line_start=line_start,
-            line_end=line_end,
-            author="legacy",
-            body="pre-#465 comment",
-            file_path="doc.md",
-            anchor_commit=anchor_commit,
-        )
-        conn.close()
-        assert row["block_id"] is None
-        return row
-
-    def _stored(self, git_source_dir, comment_id):
-        from db import get_comment, get_connection
-
-        conn = get_connection(Path(git_source_dir) / "test_comments.db")
-        stored = get_comment(conn, comment_id)
-        conn.close()
-        return stored
-
-    def test_dirty_tree_does_not_cement_a_drifted_anchor(
-        self, git_client, git_source_dir
-    ):
-        from server import build_view_payload
-
-        # Stored on 'para two' (L5).  An *uncommitted* insert pushes every
-        # paragraph down two lines, so L5 now holds 'para one' instead.
-        row = self._legacy_row(git_source_dir, line_start=5, line_end=5)
-        doc = Path(git_source_dir) / "doc.md"
-        doc.write_text("preamble\n\n" + GIT_DOC)
-
-        payload = build_view_payload("doc.md")
-        assert _find(payload, row["id"]) is not None, "the comment must stay visible"
-        assert self._stored(git_source_dir, row["id"])["block_id"] is None, (
-            "a dirty tree gives no evidence the stored line is still right, so "
-            "the block id learned from it must not be written"
-        )
-
-    def test_the_later_clean_view_can_still_heal_an_anchored_row(
-        self, git_client, git_source_dir
-    ):
-        """The point of not cementing: blame gets its turn once work lands.
-
-        Uses a #406-era row (``anchor_commit`` set, ``block_id`` NULL), because
-        that is the only row blame will touch — one with no anchor commit is
-        never migrated, so nothing could heal it on any view.  Cementing during
-        the dirty window is what would rob this row of its correction.
-        """
-        from server import build_view_payload
-
-        head0 = _git(git_source_dir, "rev-parse", "HEAD")
-        row = self._legacy_row(
-            git_source_dir, line_start=5, line_end=5, anchor_commit=head0
-        )
-        doc = Path(git_source_dir) / "doc.md"
-        moved = "preamble\n\n" + GIT_DOC  # 'para two' L5 -> L7
-        doc.write_text(moved)
-        build_view_payload("doc.md")  # dirty view — must not cement
-        assert self._stored(git_source_dir, row["id"])["block_id"] is None
-
-        _git(git_source_dir, "add", "doc.md")
-        _git(git_source_dir, "commit", "-qm", "insert a preamble")
-        build_view_payload("doc.md")
-
-        stored = self._stored(git_source_dir, row["id"])
-        assert stored["line_start"] == 7, "blame should have relocated the anchor"
-        assert stored["block_id"] == _block_id_of(moved, 7), (
-            "on a clean tree the row should heal onto 'para two' at its new line"
-        )
-        assert stored["block_offset"] == 0
-
-    def test_clean_tree_still_backfills(self, git_client, git_source_dir):
-        """The gate is about missing evidence, not about git roots."""
-        from server import build_view_payload
-
-        row = self._legacy_row(git_source_dir, line_start=5, line_end=5)
-        build_view_payload("doc.md")
-        stored = self._stored(git_source_dir, row["id"])
-        assert stored["block_id"] == _block_id_of(GIT_DOC, 5)
-        assert stored["block_offset"] == 0
-
-    def test_the_dirty_check_is_skipped_when_no_row_needs_backfilling(
-        self, git_client, git_source_dir, monkeypatch
-    ):
-        """The gate shells out to git, so it must not run for nothing.
-
-        It exists to decide whether a *missing* block id may be written.  Every
-        view of a file whose comments are already anchored — the steady state —
-        was paying two subprocesses to answer a question it never asked.
-        """
-        import server
-        from server import build_view_payload
-
-        calls = []
-        real = server._is_tracked_and_dirty
-        monkeypatch.setattr(
-            server,
-            "_is_tracked_and_dirty",
-            lambda target: (calls.append(target), real(target))[1],
-        )
-
-        _post_comment(git_client, git_source_dir, 5, 5, "anchored on create")
-        build_view_payload("doc.md")
-        assert calls == [], "no row was missing an id, so nothing had to be decided"
-
-        # Two legacy rows, so "answered once and cached" is distinguishable from
-        # "answered per row" — with one row the two are the same number.
-        self._legacy_row(git_source_dir, line_start=3, line_end=3)
-        self._legacy_row(git_source_dir, line_start=5, line_end=5)
-        build_view_payload("doc.md")
-        assert len(calls) == 1, "the gate is per view, not per row"
-
-    def test_backfill_keeps_the_offset_the_legacy_row_sits_at(
-        self, git_client, git_source_dir
-    ):
-        """A legacy row part-way into a block must not snap to the block start.
-
-        Every other backfill fixture puts the comment on its block's own first
-        line, where `line_start - block.start_line` and a hard-coded 0 are the
-        same number — so nothing distinguishes the formula from the constant.
-        They are not the same for a comment about the middle of a paragraph, and
-        the mistake is permanent: once written, the id outranks blame forever.
-        """
-        from server import build_view_payload
-
-        doc = Path(git_source_dir) / "doc.md"
-        multi = "# Title\n\nalpha\nbeta\ngamma\n\ntail\n"
-        doc.write_text(multi)
-        _git(git_source_dir, "add", "doc.md")
-        _git(git_source_dir, "commit", "-qm", "a multi-line block")
-
-        # 'gamma' is L5, two lines into the paragraph block that starts at L3.
-        row = self._legacy_row(git_source_dir, line_start=5, line_end=5)
-        build_view_payload("doc.md")
-
-        stored = self._stored(git_source_dir, row["id"])
-        assert stored["block_id"] == _block_id_of(multi, 5)
-        assert stored["block_offset"] == 2
-
-        payload = build_view_payload("doc.md")
-        source = payload["source"].splitlines()
-        comment = _find(payload, row["id"])
-        assert source[comment["line_start"] - 1] == "gamma"
-
-    def test_a_repo_with_no_commits_does_not_block_backfill(self, tmp_path):
-        """No HEAD means there is no blame migration to wait for, ever.
-
-        The gate exists to leave room for a correction that is still coming.  A
-        repo with nothing committed has no HEAD to diff or blame against, so
-        holding the backfill back there would withhold it permanently.
-        """
-        from server import build_view_payload, configure
-
-        (tmp_path / "doc.md").write_text(GIT_DOC)
-        _git(tmp_path, "init", "-q")
-        _git(tmp_path, "config", "user.email", "test@example.com")
-        _git(tmp_path, "config", "user.name", "Test")
-        _git(tmp_path, "add", "doc.md")  # tracked, but never committed
-
-        configure(str(tmp_path), tmp_path / "test_comments.db")
-        row = self._legacy_row(tmp_path, line_start=5, line_end=5)
-        build_view_payload("doc.md")
-
-        assert self._stored(tmp_path, row["id"])["block_id"] == _block_id_of(GIT_DOC, 5)
-
-    def test_a_dirty_file_named_like_an_option_still_blocks_backfill(self, tmp_path):
-        """The consequence of the gate misreading an option-shaped filename.
-
-        `_is_tracked_and_dirty()` decides this, and it answers by shelling out to
-        `git ls-files` with the filename as a pathspec.  For a name git takes for
-        an unknown option that call fails, which reads as "not tracked" — so the
-        served file looks like a non-git file, the gate opens, and the drifted
-        line gets cemented into a block id.  The row is then anchored to text its
-        author never commented on, permanently: a block-id hit outranks blame from
-        then on, so the clean view that could have fixed it never gets its turn.
-
-        Uses a whole repo of its own rather than `git_source_dir`, because the
-        filename is the variable under test.
-        """
-        from db import create_comment, get_connection, init_db
-        from file_id import derive_file_id
-        from server import build_view_payload, configure
-
-        name = "--foo.md"
-        doc = tmp_path / name
-        doc.write_text(GIT_DOC)
-        _git(tmp_path, "init", "-q")
-        _git(tmp_path, "config", "user.email", "test@example.com")
-        _git(tmp_path, "config", "user.name", "Test")
-        _git(tmp_path, "add", "--", name)
-        _git(tmp_path, "commit", "-qm", "commit an option-shaped filename")
-
-        configure(str(tmp_path), tmp_path / "test_comments.db")
-        conn = get_connection(tmp_path / "test_comments.db")
-        init_db(conn)
-        row = create_comment(
-            conn,
-            file_id=derive_file_id(str(doc)),
-            line_start=5,
-            line_end=5,
-            author="legacy",
-            body="pre-#465 comment",
-            file_path=name,
-        )
-        conn.close()
-        assert row["block_id"] is None, "the fixture must be a pre-#465 row"
-
-        # Uncommitted: 'para two' moves L5 -> L7, so the stored L5 now names
-        # 'para one' — the drift that must not be turned into a permanent id.
-        doc.write_text("preamble\n\n" + GIT_DOC)
-
-        payload = build_view_payload(name)
-
-        assert _find(payload, row["id"]) is not None, "the comment must stay visible"
-        assert self._stored(tmp_path, row["id"])["block_id"] is None, (
-            "a dirty tracked file gives no evidence the stored line is still "
-            "right, whatever the file is called"
-        )
 
 
 # ── Same-block reply threading (#465, Phase 2) ───────────────────────────
@@ -5985,7 +5332,7 @@ class TestCrossBlockOrCrossFileExplicitParent:
     def test_a_legacy_parent_with_no_file_path_is_still_honoured(self, anchored):
         """Rows predating the ``file_path`` column match by ``file_id``, as elsewhere.
 
-        ``latest_comment_in_block()`` scopes a block's thread with
+        ``_comments_on_file()`` scopes a block's thread with
         ``file_path = ? OR (file_path IS NULL AND file_id = ?)``.  A guard that
         compares ``file_path`` alone reads such a row as cross-file and starts
         rejecting replies to it -- a legal parent turned into a client error by
@@ -6127,12 +5474,13 @@ class TestCrossBlockOrCrossFileExplicitParent:
         apart -- the not-found guard names the id too, so the id alone would
         leave this green on a fixture that stored no parent at all.
 
-        The fixture assumption is asserted through ``_rendered_block_of()``,
+        The fixture assumption is asserted through ``_BlockFinder.find()``,
         which is what the block guard consults, and not on the stored ids: a
         parent whose text is absent here is on no block, which leaves the block
         guard silent and this test green on the file guard alone.
         """
-        from server import _rendered_block_of
+        from renderer import render_markdown_blocks
+        from server import _BlockFinder
 
         other = anchored["dir"] / "other.md"
         other.write_text("# Elsewhere\n\nfirst paragraph\n\ntail\n")
@@ -6140,7 +5488,8 @@ class TestCrossBlockOrCrossFileExplicitParent:
             anchored["client"], path="other.md", line_start=3, body="on other"
         )
         here = _post_json_comment(anchored["client"], line_start=5, body="on doc")
-        placed = _rendered_block_of(parent, anchored["doc"])
+        blocks = render_markdown_blocks(DOC_465)
+        placed, _ = _BlockFinder(blocks, {}.get).find(parent)
         assert placed is not None and placed["block_id"] != here["block_id"], (
             "fixture assumption: the block guard must have an objection of its "
             "own, or the file guard is the only one that can answer and this "
@@ -6182,13 +5531,13 @@ class TestCrossBlockOrCrossFileExplicitParent:
         file" is a positive claim about the document -- made here on the
         strength of a permission bit.  Accepting is also what every neighbour on
         this path already does with the same file: ``_block_anchor_for_new_comment()``
-        answers ``(None, None, None)`` and ``_rendered_block_of()`` answers
+        answers ``(None, None, None)`` and ``_BlockFinder.find()`` answers
         ``None``, both meaning "no placement to compare against, so nothing to
         refuse on".
 
         Only the legacy arm reaches it.  A parent carrying a ``file_path``
         settles the file by string comparison, and the derivation arm
-        (``latest_comment_in_block()``) is unreachable here -- with the file
+        (``_comments_on_file()``) is unreachable here -- with the file
         unreadable the reply has no ``block_id`` of its own, so
         ``_parent_for_new_comment()`` has already returned.
         """
@@ -6341,8 +5690,8 @@ class TestCrossBlockOrCrossFileExplicitParent:
         row is not provably elsewhere -- absent is not different.
 
         The row sits at L3, which is *another* block, so this pins the choice
-        rather than dodging it: the read path would backfill the row onto the
-        L3 block, and a guard that placed a ``block_id``-less parent by its line
+        rather than dodging it: the read path shows the row on the L3 block, and
+        a guard that placed a ``block_id``-less parent by its line
         would refuse this create.  It does not, deliberately -- refusing on an
         identity the server itself invented from a line number is the mistake
         Phase 1 exists to avoid (see ``_parent_for_new_comment``).  Whether that
@@ -6381,12 +5730,8 @@ class TestCrossBlockOrCrossFileExplicitParent:
         the legacy row to L5 and the reply renders at ``depth 1``, so the two
         assertions cannot both be describing the same fact.
 
-        The door shuts behind the first reader.  This holds only while nobody
-        has viewed the document since the legacy row was written: the read path
-        backfills a ``block_id`` onto the row, and the identical create then
-        answers ``422 ... names a comment on another block`` (pinned by
-        ``test_a_parent_on_another_block_of_the_same_file_is_rejected``).  So
-        the ``_insert_row`` before any render is the condition, not a shortcut.
+        Reading the document changes neither row, so the answer is the same
+        however often it has been viewed.
 
         This is the same shape as the cost recorded in ``_may_be_content_id_of``
         for the unreadable-target fail-open (#503 item 6): reached by a
@@ -6408,7 +5753,7 @@ class TestCrossBlockOrCrossFileExplicitParent:
             3,
             5,
         ), (
-            "fixture assumption: the legacy row is backfilled onto the L3 block "
+            "fixture assumption: the legacy row is shown on the L3 block "
             "while the reply is on L5. Asserted as the two line numbers rather "
             "than as 'different', because 'different' also passes when the "
             "parent has dropped out of the view entirely and _group_of answers "
@@ -6426,41 +5771,6 @@ class TestCrossBlockOrCrossFileExplicitParent:
             "consequence of the two being grouped apart, not a lost parent_id, "
             "and a create that stopped storing the parent would satisfy the "
             "depth assertion while breaking what this test describes"
-        )
-
-    def test_one_render_first_and_the_same_create_is_refused(self, anchored):
-        """The other side of the test above: the door shuts behind the first reader.
-
-        The 201-at-depth-0 outcome is not a property of the rows, it is a
-        property of nobody having looked yet.  Render the document once and the
-        read path backfills a ``block_id`` onto the legacy row, after which the
-        byte-identical create answers 422.  One unchanging pair of rows, two
-        different answers, decided by whether a reader got there first.
-
-        This is asserted rather than left standing in the neighbouring
-        docstring, because prose does not fail.  The nearest existing 422 pin,
-        ``test_a_parent_on_another_block_of_the_same_file_is_rejected``, builds
-        its parent through the API with a real ``block_id`` and so never walks
-        the backfill path.  A regression that answered 201 here would leave that
-        test and the depth-0 test above both green.
-        """
-        import server
-
-        legacy = _insert_row(anchored, body="pre-#465 row", block_id=None, line=3)
-
-        server.build_view_payload("doc.md")
-
-        resp = self._post(anchored["client"], legacy["id"])
-        assert resp.status_code == 422, (
-            "one render is the whole difference from the test above -- the row "
-            "now carries the L3 block_id the reader gave it, so the create is a "
-            f"cross-block reply and must be refused; got {resp.status_code} "
-            f"{resp.json() if resp.status_code == 201 else resp.text}"
-        )
-        assert "another block" in str(resp.json().get("detail", "")), (
-            "the refusal has to come from the *block* guard: the not-found and "
-            "another-file guards answer 422 as well, and either would pass a "
-            f"bare status check while meaning something else; got {resp.json()!r}"
         )
 
     def test_a_reply_to_a_detached_parent_takes_its_anchor(self, anchored):
@@ -6536,7 +5846,6 @@ class TestCrossBlockOrCrossFileExplicitParent:
         resp = self._post(client, root["id"])
         assert resp.status_code == 201, resp.text
         assert resp.json()["line_end"] == 5
-
 
 
     def test_a_between_blocks_row_takes_the_last_block_above_not_the_first(
@@ -6969,7 +6278,7 @@ class TestThreadRenderingAcrossBlocks:
         clocks and interleave across the roots.
 
         The suite already covers ties (``..._same_microsecond_still_chain``, a
-        different tiebreak -- ``latest_comment_in_block``'s ``id DESC``) and
+        different tiebreak -- ``_parent_for_new_comment``'s sort by ``id``) and
         already covers a reply outranking a later root
         (``..._late_reply_sorts_under_its_root_not_by_time``, which needs no
         tie).  Neither builds the shape that discriminates: two roots that tie
@@ -7986,11 +7295,7 @@ MARP_DECK = (
 def dup_git():
     """A git repo whose committed doc holds two identical paragraphs.
 
-    Git-backed on purpose.  ``TestBlockIdResolution``'s ``anchored`` fixture is
-    a plain ``tmp_path``, so the blame migration is a silent no-op there and the
-    interaction that actually decides where a comment lands — blame moving the
-    stored line, then a block-id match overriding it — cannot be observed at
-    all.  Every edit below is committed for the same reason.
+    Git-backed because its edits are committed, as a finished document's are.
     """
     with tempfile.TemporaryDirectory() as td:
         doc = Path(td) / "doc.md"
@@ -8245,8 +7550,8 @@ class TestDuplicateBlockDisambiguation:
         What this test does **not** do is stand guard on its own over folding
         the context into `block_id` (#494 item 2 — `b8d75fe`'s message claimed
         it did).  Whether it notices depends on where the fold lands, because
-        ``_matching_block()`` takes the candidate key with
-        ``stored.rsplit("-", 1)[0]``.  Append the context *after* the occurrence
+        ``_digest_of()`` takes the candidate key from what comes before the
+        first ``-``.  Append the context *after* the occurrence
         and the strip takes it straight back off, leaving ``digest-occurrence``
         — a key that already includes the occurrence, so every block in the
         document lands in a bucket of its own and matching collapses to the
@@ -8356,80 +7661,6 @@ class TestDuplicateBlockDisambiguation:
         )
         assert _group_of(payload, tail["id"]) == 7
 
-    def test_a_backfilled_legacy_row_learns_a_context_too(self, dup_git):
-        """The id a pre-#467 row is given is only as good as its context.
-
-        A row that predates block ids is handed one on its first clean-tree
-        view.  Handing it the id without the context it was resolved against
-        leaves it exactly as ambiguous as before — it would be placed by
-        occurrence number for the rest of its life, on a document that has
-        already shown it holds identical blocks.
-        """
-        from db import create_comment, get_comment, get_connection
-        from renderer import render_markdown_blocks
-        from server import build_view_payload
-
-        db_path = dup_git["dir"] / "comments.db"
-        conn = get_connection(db_path)
-        row = create_comment(
-            conn,
-            file_id="fid",
-            line_start=9,
-            line_end=9,
-            author="legacy",
-            body="pre-#465 comment on the copy after beta",
-            file_path="doc.md",
-        )
-        conn.close()
-        assert row["block_id"] is None and row["block_context"] is None
-
-        build_view_payload("doc.md")
-
-        conn = get_connection(db_path)
-        stored = get_comment(conn, row["id"])
-        conn.close()
-        # The exact ids, not `is not None` (#494 item 4, #499 item 3): a
-        # not-None assertion says a backfill happened, not that it named the
-        # block the comment was written on — and naming the wrong copy of a
-        # duplicate is the failure this test exists to catch.  For the context
-        # the point is sharper still: "" is a real value here — it is what a
-        # block at the top of the document is given — so not-None passes just as
-        # happily on a context that was defaulted as on one that was computed.
-        # Both expected values are read off `block_id`, whose digest is the
-        # block's text, so they stay honest if the context itself is broken.
-        blocks = render_markdown_blocks(DUP_DOC)
-        # Named the way the assertion message names it — the copy at line 9 —
-        # rather than as ``copies[1]``, which asked the reader to reconstruct an
-        # ordering the test never states (#499).  The two conditions together
-        # are what the row's identity rests on: line 9 is where the comment was
-        # written, and 'dup para' is what makes it ambiguous, so a ``DUP_DOC``
-        # that ever stops holding a copy there fails here instead of quietly
-        # turning this into a test about a unique block.
-        commented = next(
-            b for b in blocks if b["start_line"] == 9 and b["raw"].strip() == "dup para"
-        )
-        beta = next(b for b in blocks if b["raw"].strip() == "beta")
-        assert stored["block_id"] == commented["block_id"], (
-            "the backfilled id must name the copy at line 9 — the one after "
-            "'beta' — and not the copy above it"
-        )
-        assert stored["block_context"] == beta["block_id"].rsplit("-", 1)[0], (
-            "the backfilled context must be the digest of 'beta', the nearest "
-            "preceding block whose text differs — not a default"
-        )
-
-        _commit_edit(
-            dup_git,
-            "# Title\n\ndup para\n\nalpha\n\ndup para\n\nbeta\n\ndup para\n\ngamma\n",
-            "insert a copy at the front",
-        )
-        payload = build_view_payload("doc.md")
-        assert _source_line(payload, 11) == "dup para"
-        assert _placed(payload, row["id"])["line_start"] == 11, (
-            "the backfilled context must keep naming the copy after 'beta'"
-        )
-
-
 class TestReadSurfacesAgree:
     """Every read surface must name the same line for the same comment (#468).
 
@@ -8489,73 +7720,6 @@ class TestReadSurfacesAgree:
         )
 
         assert self._api(git_client, created["id"])["detached"] is True
-
-    def test_repeated_reads_do_not_keep_rewriting_the_row(
-        self, git_client, git_source_dir
-    ):
-        """Sharing resolution lets a GET persist; it must settle after one.
-
-        Resolution's blame step owns the stored anchor (#406) and writes it, so
-        the endpoint is not side-effect free.  That is tolerable only if it is
-        idempotent: the second GET must find nothing left to do.
-        """
-        from db import get_comment, get_connection
-
-        created = _post_json_comment(git_client, line_start=5, body="on para two")
-        doc = Path(git_source_dir) / "doc.md"
-        doc.write_text("preamble\n\n" + GIT_DOC)
-        _git(git_source_dir, "add", "doc.md")
-        _git(git_source_dir, "commit", "-qm", "insert a preamble")
-
-        def stored():
-            conn = get_connection(Path(git_source_dir) / "test_comments.db")
-            row = dict(get_comment(conn, created["id"]))
-            conn.close()
-            return row
-
-        self._api(git_client, created["id"])
-        after_first = stored()
-        self._api(git_client, created["id"])
-        assert stored() == after_first, "a second GET must be a no-op on the row"
-        assert after_first["line_start"] == 7, "blame relocated the anchor"
-
-    def test_a_deleted_range_is_clamped_to_the_file_the_api_read(
-        self, git_client, git_source_dir
-    ):
-        """The one placement argument the API *persists*, pinned end to end.
-
-        When a committed edit deletes a comment's whole range, blame has no
-        surviving line to offer, so the anchor is clamped to the file's current
-        length — and then written back (``_migrate_comment_anchors()``).  The
-        ``total_lines`` the endpoint passes therefore does not merely shape a
-        response: it decides a *stored* anchor, for every later reader of both
-        surfaces.  Sharing ``_placed_comments()`` makes the two surfaces run the
-        same code; only an assertion makes them hand it the same file.
-
-        The comment goes on the last paragraph and that paragraph is deleted, so
-        the clamp lands on the final line and the stored line *is* the file
-        length — a total that is too small or too large both show up here.  The
-        response names no line, the comment being detached (DR-26).
-        """
-        from db import get_comment, get_connection
-
-        created = _post_json_comment(git_client, line_start=7, body="on para three")
-
-        remaining = "# Title\n\npara one\n\npara two\n"  # 'para three' gone
-        (Path(git_source_dir) / "doc.md").write_text(remaining)
-        _git(git_source_dir, "add", "doc.md")
-        _git(git_source_dir, "commit", "-qm", "delete para three")
-
-        source = remaining.splitlines()
-        assert self._api(git_client, created["id"])["detached"] is True
-
-        conn = get_connection(Path(git_source_dir) / "test_comments.db")
-        row = dict(get_comment(conn, created["id"]))
-        conn.close()
-        assert row["line_start"] == len(source), (
-            "the GET persisted this anchor, so a mismeasured clamp poisons the "
-            "row for every later reader — /view included"
-        )
 
     def test_the_listing_is_ordered_by_where_the_comments_now_are(
         self, git_client, git_source_dir
@@ -9626,26 +8790,6 @@ class TestAnchorTextOnCreate:
         })
         assert resp.json()["anchor_text"] is None
 
-    def test_a_row_given_its_block_id_on_read_gets_the_text_too(
-        self, client, source_dir
-    ):
-        """The read path derives an id for a row that has none (#465)."""
-        from db import create_comment, get_comment, get_connection
-
-        self._write(source_dir)
-        conn = get_connection(Path(source_dir) / "test_comments.db")
-        row = create_comment(
-            conn, file_id="f", file_path="test.md", line_start=3, line_end=3,
-            author="a", body="old row",
-        )
-        [comment] = client.get("/api/comments?path=test.md").json()
-        stored = get_comment(conn, row["id"])
-        conn.close()
-        assert stored["block_id"]
-        assert stored["anchor_text"] == self.PARAGRAPH
-        assert comment["anchor_text"] == self.PARAGRAPH
-
-
 class TestDetachedSection:
     """DR-26: detached comments are drawn above the document, not in it."""
 
@@ -9725,3 +8869,356 @@ class TestDetachedSection:
             capture_output=True, text=True, timeout=30,
         )
         assert result.returncode == 0, result.stderr
+
+
+# ── Finding an edited block by its text (DR-27) ─────────────────────────
+
+FOUND_BY = (
+    "The review server stores each comment beside the block it was written on, "
+    "and looks for that text again every time the document is read."
+)
+REWORDED = (
+    "The review server stores every comment beside the block it was written on, "
+    "and searches for that text again whenever the document is opened."
+)
+OTHER = "Deployment is one script that restarts a session and polls until it answers."
+
+
+class TestFindingAnEditedBlock:
+    """`_BlockFinder` over blocks named by their text."""
+
+    def _find(self, texts, *, anchor=FOUND_BY, **over):
+        """``(text, edited)`` of the block a comment on lost text is placed on."""
+        from renderer import render_markdown_blocks
+        from server import _BlockFinder
+
+        blocks = render_markdown_blocks("\n\n".join(texts))
+        assert [b["raw"].strip() for b in blocks] == list(texts), "one block per text"
+        comment = {
+            "id": 1, "block_id": "0011223344556677-1", "anchor_text": anchor, **over
+        }
+        block, edited = _BlockFinder(blocks, {}.get).find(comment)
+        return block and block["raw"].strip(), edited
+
+    def test_a_reworded_block_is_found_among_others(self):
+        assert self._find([OTHER, REWORDED, "tail"]) == (REWORDED, True)
+
+    def test_case_and_markup_do_not_count_as_an_edit(self):
+        assert self._find(["**One TWO** `three` _four_"], anchor="one two three four") \
+            == ("**One TWO** `three` _four_", True)
+
+    def test_unchanged_text_wins_over_a_similar_block(self):
+        from renderer import render_markdown_blocks
+
+        [block] = render_markdown_blocks(OTHER)
+        # The anchor text and the quote both name the other block.
+        assert self._find(
+            [REWORDED, OTHER], block_id=block["block_id"], quote=REWORDED
+        ) == (OTHER, False)
+
+    def test_a_row_with_no_block_id_is_never_searched_for(self):
+        assert self._find([FOUND_BY], block_id=None) == (None, False)
+
+    # -- the wrong-match side --
+
+    @pytest.mark.parametrize("words, found", [(6, True), (5, False)])
+    def test_similarity_must_reach_six_tenths(self, words, found):
+        """Ten words against ten, so each shared word is a tenth."""
+        anchor = "a1 a2 a3 a4 a5 a6 a7 a8 a9 a10".split()
+        block = " ".join(anchor[:words] + ["zz"] * (10 - words))
+        assert self._find([block], anchor=" ".join(anchor)) == (
+            (block, True) if found else (None, False)
+        )
+
+    @pytest.mark.parametrize("order", [1, -1])
+    @pytest.mark.parametrize("runner_up, found", [(7, True), (8, False)])
+    def test_the_winner_must_lead_by_two_tenths(self, runner_up, found, order):
+        """Nine tenths against seven is clear; against eight it is a guess."""
+        anchor = "a1 a2 a3 a4 a5 a6 a7 a8 a9 a10".split()
+        best = " ".join(anchor[:9] + ["zz"])
+        close = " ".join(anchor[:runner_up] + ["yy"] * (10 - runner_up))
+        assert self._find([best, close][::order], anchor=" ".join(anchor)) == (
+            (best, True) if found else (None, False)
+        )
+
+    def test_a_short_anchor_leads_by_two_tenths_too(self):
+        """A full match, 1.0, against a block with one word more, 0.8."""
+        assert self._find(["alpha beta gamma", "alpha *beta*"], anchor="alpha beta") == (
+            "alpha *beta*", True,
+        )
+
+    def test_a_close_runner_up_under_the_bar_still_counts(self):
+        """Six tenths against five: the second cannot win, but it is too close."""
+        anchor = "a1 a2 a3 a4 a5 a6 a7 a8 a9 a10".split()
+        best = " ".join(anchor[:6] + ["zz"] * 4)
+        close = " ".join(anchor[:5] + ["yy"] * 5)
+        assert self._find([best, close], anchor=" ".join(anchor)) == (None, False)
+
+    def test_only_a_score_below_the_floor_is_dropped(self):
+        """One word shared of two is exactly a half."""
+        from server import _similarity
+
+        assert _similarity(["a", "b"], ["a", "c"], 0.5) == 0.5
+        assert _similarity(["a", "b"], ["a", "c"], 0.51) == 0.0
+
+    def test_words_that_repeat_in_a_long_block_still_count(self):
+        """difflib's junk heuristic drops popular words from 200 words up."""
+        anchor, block = (
+            " ".join(f"c{i % 10}" if i % 3 else f"{rare}{i}" for i in range(300))
+            for rare in "wx"
+        )
+        assert self._find([block], anchor=anchor) == (block, True)
+
+    def test_two_copies_of_the_text_name_neither(self):
+        assert self._find([REWORDED, "between", REWORDED]) == (None, False)
+
+    def test_a_short_anchor_must_match_every_word(self):
+        """`## Away from home` is not `## Away from the code` (comment 54)."""
+        assert self._find(["Away from work"], anchor="Away from home") == (None, False)
+        assert self._find(["## Away from home"], anchor="Away from home") == (
+            "## Away from home", True,
+        )
+
+    def test_four_words_are_enough_to_match_loosely(self):
+        assert self._find(["one two three five"], anchor="one two three four") == (
+            "one two three five", True,
+        )
+
+    def test_a_replaced_paragraph_on_the_same_subject_stays_detached(self):
+        """The shape of live comments 33 and 43: shared words, another point."""
+        assert self._find([
+            "A comment on the review server is read by an agent, and the agent "
+            "answers it in the document or in a reply.",
+            OTHER,
+        ]) == (None, False)
+
+    @pytest.mark.parametrize("anchor", [None, "", "---"])
+    def test_an_anchor_with_no_words_matches_nothing(self, anchor):
+        assert self._find(["para", "---"], anchor=anchor) == (None, False)
+
+    # -- the quote --
+
+    QUOTE = "looks for that text again"
+
+    def test_the_one_block_holding_the_quote_is_found(self):
+        """A paragraph split in two: neither half need be like the whole."""
+        half = "Later, it **looks for** that\ntext again."
+        assert self._find([OTHER, half], quote=self.QUOTE) == (half, True)
+        assert self._find([OTHER, half]) == (None, False), "the quote found it"
+
+    def test_the_quote_outranks_similarity(self):
+        half = "Later, it looks for that text again."
+        assert self._find([REWORDED, half], quote=self.QUOTE) == (half, True)
+
+    def test_a_quote_in_two_blocks_names_neither(self):
+        texts = ["It looks for that text again.", "So it looks for that text again too."]
+        assert self._find(texts, quote=self.QUOTE) == (None, False)
+        # Similarity still gets its turn.
+        assert self._find([*texts, REWORDED], quote=self.QUOTE) == (REWORDED, True)
+
+    @pytest.mark.parametrize("quote, found", [
+        ("for that text again", True), ("that text again", False),
+    ])
+    def test_a_quote_needs_four_words(self, quote, found):
+        half = "Later, it looks for that text again."
+        assert self._find([half], quote=quote) == ((half, True) if found else (None, False))
+
+    def test_a_quote_matches_whole_words_in_order(self):
+        for text in ("It looks for that text against us.", "that text again looks for"):
+            assert self._find([text], quote=self.QUOTE) == (None, False)
+
+
+class TestEditedCommentOnThePage:
+    """What the reader and the API get for a comment found by its old text."""
+
+    BEFORE = f"# Title\n\n{OTHER}\n\n{FOUND_BY}\n"
+    AFTER = f"# Title\n\nnew intro\n\n{OTHER}\n\n" + REWORDED.replace(
+        ", ", ",\n"
+    ) + "\n"
+
+    @pytest.fixture
+    def edited(self, anchored):
+        anchored["doc"].write_text(self.BEFORE)
+        row = _post_json_comment(anchored["client"], line_start=5, body="why?")
+        anchored["doc"].write_text(self.AFTER)
+        return {**anchored, "row": row}
+
+    def test_it_is_on_the_whole_edited_block(self, edited):
+        [c] = edited["client"].get("/api/comments?path=doc.md").json()
+        assert (c["edited"], c["detached"]) == (True, False)
+        assert (c["line_start"], c["line_end"]) == (7, 8)
+        assert c["anchor_text"] == FOUND_BY
+
+        payload = edited["client"].get("/api/source?path=doc.md").json()
+        [shown] = payload["comments_by_block"]["7"]
+        assert shown["edited"] is True
+        assert payload["detached_comments"] == []
+
+    def test_a_comment_inside_the_block_is_on_the_whole_edited_block(self, anchored):
+        """The line it was written on may be gone, so its offset says nothing."""
+        lines = FOUND_BY.replace(", ", ",\n")
+        assert "\n" in lines
+        anchored["doc"].write_text(f"# Title\n\n{lines}\n")
+        _post_json_comment(anchored["client"], line_start=4, body="why?")
+        anchored["doc"].write_text(self.AFTER)
+        [c] = anchored["client"].get("/api/comments?path=doc.md").json()
+        assert c["edited"] is True
+        assert (c["line_start"], c["line_end"]) == (7, 8)
+
+    def test_an_unedited_comment_says_so(self, anchored):
+        _post_json_comment(anchored["client"], line_start=5)
+        [c] = anchored["client"].get("/api/comments?path=doc.md").json()
+        assert c["edited"] is False
+
+    def test_reading_writes_nothing(self, edited):
+        """So a bad edit that is undone leaves the comment where it was."""
+        from db import get_comment, get_connection
+
+        for url in ("/view", "/api/source", "/api/comments"):
+            assert edited["client"].get(f"{url}?path=doc.md").status_code == 200
+        conn = get_connection(edited["db"])
+        assert get_comment(conn, edited["row"]["id"]) == edited["row"]
+        conn.close()
+        edited["doc"].write_text(self.BEFORE)
+        [c] = edited["client"].get("/api/comments?path=doc.md").json()
+        assert (c["edited"], c["line_start"]) == (False, 5)
+
+    def test_reading_gives_a_row_with_no_block_id_none(self, anchored):
+        """Nothing says the text at its line is still what it was about."""
+        from db import get_comment, get_connection
+
+        row = _insert_row(anchored, body="old row", block_id=None, line=5)
+        [c] = anchored["client"].get("/api/comments?path=doc.md").json()
+        assert (c["line_start"], c["edited"], c["detached"]) == (5, False, False)
+        conn = get_connection(anchored["db"])
+        assert get_comment(conn, row["id"]) == row
+        conn.close()
+
+    def test_commenting_on_the_edited_block_answers_it(self, edited):
+        """Its card has no Reply button: the block is what the reader clicks."""
+        reply = _post_json_comment(edited["client"], line_start=7, body="answer")
+        assert reply["parent_id"] == edited["row"]["id"]
+        payload = edited["client"].get("/api/source?path=doc.md").json()
+        assert [(c["body"], c["depth"]) for c in payload["comments_by_block"]["7"]] == [
+            ("why?", 0), ("answer", 1),
+        ]
+
+    def test_it_can_be_answered_by_id_on_its_new_block_only(self, edited):
+        def post(line):
+            return edited["client"].post("/api/comments", json={
+                "file_id": "fid", "path": "doc.md", "body": "r",
+                "line_start": line, "line_end": line, "parent_id": edited["row"]["id"],
+            })
+
+        reply = post(7)
+        assert reply.status_code == 201, reply.text
+        assert reply.json()["anchor_text"] != FOUND_BY, "it answers the new wording"
+        assert post(5).status_code == 422
+
+    def test_the_latest_comment_on_the_block_is_answered(self, anchored):
+        """Latest by time, not by line: the rows arrive in line order."""
+        client = anchored["client"]
+        anchored["doc"].write_text("# Title\n\none two\nthree four\nfive six\n")
+        _post_json_comment(client, line_start=5, body="first")
+        second = _post_json_comment(client, line_start=3, body="second")
+        third = _post_json_comment(client, line_start=4, body="third")
+        assert third["parent_id"] == second["id"]
+
+
+class TestReplyFollowsItsParent:
+    """A reply with no quote to search for is about what its parent is about."""
+
+    LONG = (
+        "The nightly job copies every table to the replica and compares the row "
+        "counts before it reports success to the channel."
+    )
+    SHORT = "Operators are paged whenever two consecutive runs fail."
+    WHOLE = f"# Title\n\n{LONG} {SHORT}\n"
+    SPLIT = f"# Title\n\n{LONG}\n\n{SHORT}\n"
+
+    def _post(self, client, line, body, **over):
+        resp = client.post("/api/comments", json={
+            "file_id": "fid", "path": "doc.md", "line_start": line, "line_end": line,
+            "body": body, **over,
+        })
+        assert resp.status_code == 201, resp.text
+        return resp.json()
+
+    @pytest.fixture
+    def thread(self, anchored):
+        """A comment on the short sentence, and two plain replies to it."""
+        client = anchored["client"]
+        anchored["doc"].write_text(self.WHOLE)
+        root = self._post(client, 3, "page on the first",
+                          quote="whenever two consecutive runs fail")
+        self._post(client, 3, "agreed")
+        self._post(client, 3, "me too")
+        return {**anchored, "root": root}
+
+    def _placed(self, client):
+        payload = client.get("/api/source?path=doc.md").json()
+        return {
+            line: [(c["body"], c["depth"]) for c in group]
+            for line, group in [
+                *payload["comments_by_block"].items(),
+                ("detached", payload["detached_comments"]),
+            ] if group
+        }
+
+    THREAD = [("page on the first", 0), ("agreed", 1), ("me too", 1)]
+
+    def test_a_split_paragraph_keeps_the_thread_on_the_quoted_half(self, thread):
+        thread["doc"].write_text(self.SPLIT)
+        assert self._placed(thread["client"]) == {"5": self.THREAD}
+
+    def test_the_moved_reply_can_be_answered_there(self, thread):
+        """The create route places a parent through its own parents too."""
+        thread["doc"].write_text(self.SPLIT)
+        reply = thread["client"].get("/api/comments?path=doc.md").json()[2]
+        assert reply["body"] == "me too"
+        self._post(thread["client"], 5, "done", parent_id=reply["id"])
+        assert self._placed(thread["client"]) == {"5": [*self.THREAD, ("done", 1)]}
+
+    def test_a_reply_to_a_detached_parent_returns_with_it(self, thread):
+        thread["doc"].write_text("# Title\n")
+        self._post(thread["client"], 1, "where did it go", parent_id=thread["root"]["id"])
+        whole = [*self.THREAD, ("where did it go", 1)]
+        assert self._placed(thread["client"]) == {"detached": whole}
+        thread["doc"].write_text(self.SPLIT)
+        assert self._placed(thread["client"]) == {"5": whole}
+
+    def test_a_quote_too_short_to_search_for_does_not_part_the_thread(self, thread):
+        self._post(thread["client"], 3, "define it", quote="consecutive runs fail")
+        thread["doc"].write_text(self.SPLIT)
+        assert self._placed(thread["client"]) == {"5": [*self.THREAD, ("define it", 1)]}
+
+    def test_a_reply_with_its_own_quote_is_placed_by_it(self, thread):
+        self._post(thread["client"], 3, "which table?",
+                   quote="copies every table to")  # four words, just enough
+        thread["doc"].write_text(self.SPLIT)
+        assert self._placed(thread["client"]) == {
+            "3": [("which table?", 0)], "5": self.THREAD,
+        }
+
+    def test_a_reply_written_after_an_edit_is_placed_by_the_new_text(self, thread):
+        """It answers the wording its author saw, not the one before."""
+        client = thread["client"]
+        thread["doc"].write_text(f"# Title\n\n{OTHER} {self.SHORT}\n")
+        self._post(client, 3, "now it is right")
+        thread["doc"].write_text(f"# Title\n\n{OTHER}\n\n{self.SHORT}\n")
+        assert self._placed(client) == {
+            "3": [("now it is right", 0)], "5": self.THREAD,
+        }
+
+    def test_a_parent_cycle_does_not_hang_the_search(self, anchored):
+        """The routes cannot write one; a hand-edited database can."""
+        import sqlite3
+
+        client = anchored["client"]
+        first = self._post(client, 5, "one")
+        second = self._post(client, 5, "two")
+        with sqlite3.connect(anchored["db"]) as conn:
+            conn.execute("UPDATE comments SET parent_id = ? WHERE id = ?",
+                         (second["id"], first["id"]))
+        listed = client.get("/api/comments?path=doc.md").json()
+        assert [c["line_start"] for c in listed] == [5, 5]

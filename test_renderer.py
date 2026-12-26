@@ -542,7 +542,7 @@ def test_a_raw_offset_inside_a_collapsed_run_maps_to_the_run():
 
 def test_an_offset_naming_no_normalized_line_is_reported_not_clamped():
     """Out of range must be visible to the caller: a comment that cannot be
-    placed inside its block has to keep the line blame gave it, and silently
+    placed inside its block has to keep its stored line, and silently
     clamping to the nearest line would hide that from the decision."""
     from renderer import raw_offset
 

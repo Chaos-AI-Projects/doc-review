@@ -22,6 +22,12 @@
             '<button type="submit">' + label + "</button></form>";
     }
 
+    function anchorTextHtml(text) {
+        return text
+            ? '<pre class="anchor-text">' + escapeHtml(text) + "</pre>"
+            : '<p class="anchor-text">The original text was not recorded.</p>';
+    }
+
     function commentCardHtml(c, path) {
         var cls = "comment-card" + (c.resolved ? " resolved" : "");
         // Indent by the depth the server resolved, not by parent_id (#465
@@ -32,6 +38,7 @@
         if (c.depth) cls += " reply";
         var html = '<div class="' + cls + '"><div class="comment-meta">';
         if (c.parent_id) html += '<span class="reply-badge">reply</span> ';
+        if (c.edited) html += '<span class="edited-badge">edited</span> ';
         html += "<strong>" + escapeHtml(c.author) + "</strong> &middot; ";
         if (!c.detached) {
             html += "L" + c.line_start +
@@ -39,6 +46,10 @@
         }
         html += escapeHtml(c.created_at.slice(0, 16)) +
             (c.resolved ? " &middot; <em>resolved</em>" : "") + "</div>";
+        if (c.edited) {
+            // DR-27: the block was found by its old text, and reads differently now.
+            html += anchorTextHtml(c.anchor_text);
+        }
         if (c.quote) {
             // DR-7: the span this comment is about, not just its block.
             html += '<blockquote class="comment-quote-text">' +
@@ -65,12 +76,6 @@
             threads[threads.length - 1].push(comments[i]);
         }
         return threads;
-    }
-
-    function anchorTextHtml(text) {
-        return text
-            ? '<pre class="anchor-text">' + escapeHtml(text) + "</pre>"
-            : '<p class="anchor-text">The original text was not recorded.</p>';
     }
 
     /* The text a thread was about, then its cards.  A reply written after the

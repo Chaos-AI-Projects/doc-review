@@ -16,10 +16,11 @@ comments:
     file_path   TEXT                 -- relative path at comment-creation time (nullable for legacy)
     anchor_commit TEXT               -- commit of the served file's repo at which
                                      -- line_start/line_end were last known correct
-                                     -- (NULL: untracked/dirty at creation, or legacy)
+                                     -- (NULL: untracked/dirty at creation, or legacy).
+                                     -- A record only: nothing places a comment by it.
     block_id    TEXT                 -- content-derived id of the commented block
-                                     -- (#465; NULL for legacy rows, backfilled on
-                                     -- the first successful line-based resolution)
+                                     -- (#465; NULL for legacy rows and for a line in
+                                     -- no block, which keep their stored line)
     block_context TEXT               -- digest of the block preceding the commented one
                                      -- when it was written (#467), or '' for the first
                                      -- block.  Tells identical blocks apart, where the
@@ -30,18 +31,15 @@ comments:
     block_offset INTEGER             -- how many lines into its block the comment began
                                      -- when it was written, so it can be placed inside
                                      -- the block wherever the block now sits (#465
-                                     -- review; NULL for legacy rows, written alongside
-                                     -- block_id).  An offset rather than the block's
-                                     -- start line because the blame migration rewrites
-                                     -- line_start, which would leave a stored start
-                                     -- line stale and double-count the displacement.
+                                     -- review; NULL for legacy rows).
     quote       TEXT                 -- the text the reviewer selected inside the block
                                      -- (DR-7), highlighted on render.  NULL when the
                                      -- comment is on the whole block, which is every
                                      -- row written before DR-7.
     anchor_text TEXT                 -- the source of the commented block as it was when
                                      -- the comment was written (DR-25), so what it was
-                                     -- about can still be shown after an edit.  NULL
+                                     -- about can still be shown, and searched for,
+                                     -- after an edit (DR-27).  NULL
                                      -- when the line was in no block, and on older rows
                                      -- backfill_anchor_text.py has not filled.
 """
@@ -202,61 +200,6 @@ def list_comments_by_path(
     return [dict(row) for row in conn.execute(query, params).fetchall()]
 
 
-def update_comment_anchor(
-    conn: sqlite3.Connection,
-    comment_id: int,
-    *,
-    line_start: int,
-    line_end: int,
-    anchor_commit: str,
-) -> None:
-    """Persist a migrated line anchor (see #406: reverse-blame migration)."""
-    conn.execute(
-        """UPDATE comments
-           SET line_start = ?, line_end = ?, anchor_commit = ?, updated_at = ?
-           WHERE id = ?""",
-        (line_start, line_end, anchor_commit, _now_iso(), comment_id),
-    )
-    conn.commit()
-
-
-def set_comment_block_id(
-    conn: sqlite3.Connection,
-    comment_id: int,
-    block_id: str,
-    block_offset: int | None,
-    block_context: str | None = None,
-    anchor_text: str | None = None,
-) -> None:
-    """Backfill the block anchor of a pre-#465 row.
-
-    Only the block anchor is written: learning a comment's block is bookkeeping,
-    not an edit, so the line anchor and ``updated_at`` stay as the author left
-    them.  ``block_offset`` is written with ``block_id`` because the pair is what
-    places the comment: the id says which block, the offset says how far into it.
-    It is ``int | None`` rather than ``int`` because the backfill passes
-    ``normalized_offset()``, which is None for a block that normalizes to
-    nothing and so has no line to name.  That case still gets its ``block_id``:
-    the id is what places the comment, and NULL is stored rather than 0, which
-    is a real offset meaning "the block's first line".
-
-    ``block_context`` (#467) is written with them for the same reason: an id
-    resolved on a document that holds several identical blocks names the copy it
-    was resolved against only while nothing is reordered, and the context is what
-    keeps naming it afterwards.  It defaults to ``None`` so a caller that has not
-    got one leaves the column NULL rather than storing a context of ``''``, which
-    is a real value meaning "first block in the document".
-
-    ``anchor_text`` (DR-25) is the source of that same block.
-    """
-    conn.execute(
-        "UPDATE comments SET block_id = ?, block_offset = ?, block_context = ?, "
-        "anchor_text = ? WHERE id = ?",
-        (block_id, block_offset, block_context, anchor_text, comment_id),
-    )
-    conn.commit()
-
-
 def set_comment_anchor_text(
     conn: sqlite3.Connection, comment_id: int, anchor_text: str
 ) -> None:
@@ -270,35 +213,6 @@ def set_comment_anchor_text(
         (anchor_text, comment_id),
     )
     conn.commit()
-
-
-def latest_comment_in_block(
-    conn: sqlite3.Connection,
-    *,
-    block_id: str,
-    file_path: str,
-    file_id: str,
-) -> dict | None:
-    """The most recent comment already written on this block (#465 Phase 2).
-
-    Scoped exactly the way the view collects a file's comments: rows carrying
-    this ``file_path``, plus legacy rows that predate the column and match by
-    content id.  A ``block_id`` is derived from block *content*, so the same
-    boilerplate in two documents shares one — the file scope is what keeps
-    their threads apart.
-
-    Ordered by ``id`` after ``created_at`` because two comments written in the
-    same microsecond would otherwise tie, and "the latest" has to be one row.
-    """
-    row = conn.execute(
-        """SELECT * FROM comments
-            WHERE block_id = ?
-              AND (file_path = ? OR (file_path IS NULL AND file_id = ?))
-            ORDER BY created_at DESC, id DESC
-            LIMIT 1""",
-        (block_id, file_path, file_id),
-    ).fetchone()
-    return dict(row) if row else None
 
 
 def resolve_comment(conn: sqlite3.Connection, comment_id: int) -> dict | None:

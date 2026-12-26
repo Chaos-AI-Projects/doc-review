@@ -778,7 +778,8 @@ mark.comment-quote {
     overflow-wrap: anywhere;
 }
 
-.reply-badge {
+.reply-badge,
+.edited-badge {
     display: inline-block;
     background: var(--selected-bg);
     color: var(--accent);

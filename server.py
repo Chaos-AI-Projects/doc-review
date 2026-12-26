@@ -7,9 +7,11 @@ Serves on 127.0.0.1:28080 by default (override with --host / --port).
 """
 
 import argparse
+import difflib
 import functools
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -34,13 +36,10 @@ from db import (
     get_comment,
     get_connection,
     init_db,
-    latest_comment_in_block,
     list_comments,
     list_comments_by_path,
     resolve_comment,
-    set_comment_block_id,
     unresolve_comment,
-    update_comment_anchor,
 )
 from file_id import derive_file_id
 from renderer import (
@@ -271,8 +270,8 @@ def _git_run(target: Path, *args: str) -> subprocess.CompletedProcess | None:
 
     None means *no answer* — git is missing or hung — as opposed to a
     CompletedProcess carrying git's own verdict in its return code.  Callers
-    must map that third state deliberately: the two guards below both fail
-    towards "no git evidence", but they spell that as different values.
+    must map that third state deliberately: the guards below fail towards "no git
+    evidence", but they spell that as different values.
     """
     try:
         return subprocess.run(
@@ -298,21 +297,12 @@ def _git_is_tracked(target: Path) -> bool:
     return proc is not None and proc.returncode == 0
 
 
-def _git_has_head(target: Path) -> bool:
-    """True when the repo containing *target* has at least one commit."""
-    proc = _git_run(target, "rev-parse", "--verify", "-q", "HEAD")
-    return proc is not None and proc.returncode == 0
-
-
 def _git_matches_head(target: Path) -> bool | None:
     """True when *target* is identical to HEAD, False when it differs, None
     when git gave no answer.
 
-    Only meaningful once HEAD exists: in a repo with no commits ``diff HEAD``
-    fails because HEAD does not resolve, not because the file changed, and this
-    reports a plain False.  A caller that must not read that as "changed" has to
-    gate on `_git_has_head()` itself — which is a difference in the *answer*
-    the two guards below want, not in the plumbing they share.
+    In a repo with no commits ``diff HEAD`` fails because HEAD does not resolve,
+    and this reports a plain False.
     """
     proc = _git_run(target, "diff", "--quiet", "HEAD", "--", target.name)
     if proc is None:
@@ -331,116 +321,6 @@ def _git_head_if_clean(target: Path) -> str | None:
     if head is None or head.returncode != 0:
         return None
     return head.stdout.strip() or None
-
-
-def _is_tracked_and_dirty(target: Path) -> bool:
-    """True when *target* is git-tracked but differs from HEAD.
-
-    Distinct from ``not _git_head_if_clean(target)``, which cannot tell a dirty
-    file from one that git does not know about.  The difference matters for the
-    block-id backfill: a dirty tracked file has a correction mechanism (the
-    reverse-blame migration) that is being skipped, so its stored line carries
-    no evidence and must not be turned into a permanent block id.  A file with
-    no git behind it has no such mechanism to wait for.
-
-    Shares its plumbing with `_git_head_if_clean()` but not its answer: only an
-    explicit "git says this differs from HEAD" counts as dirty, so a file git
-    does not track, and a repo with no commits — nothing for the blame
-    migration to arrive from — are both False rather than dirty by default.
-    """
-    if not _git_is_tracked(target):
-        return False
-    if not _git_has_head(target):
-        # A repo with no commits: nothing to diff against, and nothing for the
-        # blame migration to arrive from later either.  `_git_matches_head()`
-        # would answer False (diff fails on the unresolvable HEAD) and that
-        # False must not become "dirty".
-        return False
-    return _git_matches_head(target) is False
-
-
-def _blame_surviving_lines(
-    target: Path, anchor_commit: str, head: str, line_start: int, line_end: int
-) -> list[int] | None:
-    """Map *line_start..line_end* (valid at *anchor_commit*) to the line
-    numbers those lines occupy in *head*, via reverse blame.
-
-    Returns the surviving line numbers in HEAD ([] when the whole range was
-    deleted), or None when blame itself failed (caller should leave the
-    stored anchor untouched).
-    """
-    try:
-        result = subprocess.run(
-            [
-                "git", "-C", str(target.parent),
-                "blame", "--reverse", "--porcelain",
-                f"{anchor_commit}..HEAD",
-                "-L", f"{line_start},{line_end}",
-                "--", target.name,
-            ],
-            # `errors="replace"` for the same reason `_git_run()` carries it,
-            # but reached through a wider door: porcelain blame prints the
-            # file's *own content*, so any tracked file holding a byte that is
-            # not UTF-8 breaks this — no odd filename required.  Strict
-            # decoding raises inside `subprocess.run`, past the `except` below,
-            # out of a function whose contract is to answer None.
-            # This keeps its own `subprocess.run` rather than joining
-            # `_git_run()`: the 10s timeout is not `_git_run()`'s hardcoded 5s.
-            capture_output=True, text=True, errors="replace", timeout=10,
-        )
-    except (subprocess.TimeoutExpired, FileNotFoundError):
-        return None
-    if result.returncode != 0:
-        return None
-    survivors = []
-    for line in result.stdout.splitlines():
-        m = _BLAME_HEADER_RE.match(line)
-        # Reverse blame attributes a line to the last commit in which it
-        # existed; lines surviving to HEAD are attributed to HEAD itself,
-        # with the header's second field being the line number in HEAD.
-        if m and m.group(1) == head:
-            survivors.append(int(m.group(2)))
-    return survivors
-
-
-def _migrate_comment_anchors(
-    conn, comments: list[dict], target: Path, total_lines: int
-) -> None:
-    """Re-anchor comments whose anchor_commit lags the file's current HEAD.
-
-    Mutates *comments* in place and persists updates, so blame runs once per
-    edit rather than on every view.  Skipped entirely when the file is
-    untracked or has uncommitted changes (dirty tree: serve stored anchors).
-    Legacy rows (anchor_commit NULL) are never touched.
-    """
-    head: str | None = None
-    head_checked = False
-    for c in comments:
-        anchor = c.get("anchor_commit")
-        if not anchor:
-            continue
-        if not head_checked:
-            head = _git_head_if_clean(target)
-            head_checked = True
-        if head is None or anchor == head:
-            continue
-        survivors = _blame_surviving_lines(
-            target, anchor, head, c["line_start"], c["line_end"]
-        )
-        if survivors is None:
-            continue  # git failure — serve stored anchors unchanged
-        if survivors:
-            new_start, new_end = min(survivors), max(survivors)
-        else:
-            # Whole range deleted: clamp to current file length so the
-            # comment stays visible on the nearest block.
-            new_start = max(1, min(c["line_start"], total_lines))
-            new_end = max(1, min(c["line_end"], total_lines))
-        update_comment_anchor(
-            conn, c["id"],
-            line_start=new_start, line_end=new_end, anchor_commit=head,
-        )
-        c["line_start"], c["line_end"], c["anchor_commit"] = new_start, new_end, head
 
 
 # ── Block-id anchoring (#465) ───────────────────────────────────────────
@@ -487,9 +367,8 @@ def _block_anchor_for_new_comment(
 
     The offset is stored alongside the id because the id alone says *which* text
     a comment is about but not *where in it* the comment sits.  It is an offset
-    rather than the block's start line so that it stays true no matter what else
-    moves: the blame migration rewrites ``line_start``, and anything measured
-    against a stored absolute line would count that displacement a second time.
+    rather than the block's start line so that it stays true wherever the block
+    moves.
 
     It is counted in *normalized* lines, the same space the block id is hashed
     in, so the two anchors cannot disagree: an edit that leaves the id valid
@@ -636,7 +515,7 @@ def _may_be_content_id_of(file_id: str | None, target: Path) -> bool:
     cannot act on it, which is what #470/#472 took off this field.
 
     It is the same answer its neighbours already give for the same file:
-    ``_block_anchor_for_new_comment()`` and ``_rendered_block_of()`` both fall
+    ``_block_anchor_for_new_comment()`` and ``_finder_for()`` both fall
     back to "no placement to compare against" rather than to a refusal.  Kept
     out of ``derive_file_id()`` on purpose: an identity function that invents an
     id for a file it cannot read would hand a wrong one to the callers that
@@ -712,7 +591,7 @@ def _parent_for_new_comment(
     not attached to the comment it answers.  Refusing it says so instead.
 
     Some things that look foreign are not.  "Another file" is decided the way
-    ``latest_comment_in_block()`` already scopes a block's thread — by
+    ``_comments_on_file()`` already scopes a block's thread — by
     ``file_path`` when the row carries one, by ``file_id`` when it predates the
     column — so a legacy row is not read as foreign for want of a column added
     later, nor for a target whose id cannot be derived at all (see
@@ -722,11 +601,11 @@ def _parent_for_new_comment(
     placed by its line, which is often this very block.
 
     And "another block" has to mean the block the parent is *displayed* on, not
-    the id it was stored with, so the parent is put through
-    ``_rendered_block_of()``: a copy of a repeated block keeps its text and
-    changes its number.  A *detached* parent is displayed on no block at all
-    (DR-26), so it is never on another one, and the reply joins it in the
-    detached section (``_new_comment_anchor()``).
+    the id it was stored with, so the parent is put through ``_BlockFinder``: a
+    copy of a repeated block keeps its text and changes its number, and an
+    edited block changes its id altogether.  A *detached* parent is displayed on
+    no block at all (DR-26), so it is never on another one, and the reply joins
+    it in the detached section (``_new_comment_anchor()``).
 
     The file check runs before the block check, and for a parent both would
     refuse that order decides which of the two the caller is told (#503 item 2).
@@ -740,8 +619,8 @@ def _parent_for_new_comment(
     (Only a parent carrying a stored ``block_id`` is resolved at all.  That is
     the rule above — a row with none is in no block rather than another one —
     kept here as a fast path as well, since it saves reading and rendering the
-    file on every explicit-parent create; ``_rendered_block_of()`` answers
-    ``None`` for such a row anyway, so the two cannot disagree.)
+    file on every explicit-parent create; ``_BlockFinder.find()`` names no block
+    for such a row anyway, so the two cannot disagree.)
     """
     if explicit:
         parent = get_comment(conn, explicit) if _fits_sqlite_integer(explicit) else None
@@ -759,7 +638,7 @@ def _parent_for_new_comment(
                 detail=f"parent_id {explicit} names a comment on another file",
             )
         if block_id and parent["block_id"]:
-            rendered_on = _rendered_block_of(parent, target)
+            rendered_on, _ = _finder_for(conn, target).find(parent)
             if rendered_on is not None and rendered_on["block_id"] != block_id:
                 raise HTTPException(
                     status_code=422,
@@ -768,13 +647,18 @@ def _parent_for_new_comment(
         return explicit
     if not block_id:
         return None
-    latest = latest_comment_in_block(
-        conn,
-        block_id=block_id,
-        file_path=path,
-        file_id=derive_file_id(str(target)),
-    )
-    return latest["id"] if latest else None
+    # By the block each comment is displayed on, not the id it was stored with:
+    # clicking the block is how the reader answers what is shown there, and that
+    # includes a comment written before the block was edited (DR-27).
+    finder = _finder_for(conn, target)
+    in_block = []
+    for comment in _comments_on_file(conn, path, target):
+        block, _ = finder.find(comment)
+        if block is not None and block["block_id"] == block_id:
+            in_block.append(comment)
+    # `id` breaks a tie between two comments of the same microsecond.
+    in_block.sort(key=lambda c: (c["created_at"], c["id"]))
+    return in_block[-1]["id"] if in_block else None
 
 
 def _thread_root_of(
@@ -791,8 +675,8 @@ def _thread_root_of(
     it as this comment's root would indent the reply under nothing and sort it
     by a timestamp from a thread that is not on screen, which can put it above
     the root of the block it is actually in.  Parent and child normally share a
-    block, and so share a group; they come apart when only one of them
-    detaches, and then the reply has to stand on its own.  The detached comments
+    block, and so share a group; they come apart when an edit moves or detaches
+    only one of them, and then the reply has to stand on its own.  The detached comments
     of a file are one group, so a thread among them stays a thread.
 
     Every comment resolves to a member of *comments* in its own group (its own
@@ -818,79 +702,168 @@ def _thread_root_of(
     return root_of
 
 
-def _matching_block(
-    c: dict, by_id: dict[str, dict], by_digest: dict[str, list[dict]]
-) -> dict | None:
-    """The block in the current render that a comment's stored id names (#467).
+# DR-22: a block has to be this similar to a comment's anchor text, and this far
+# ahead of the runner-up, before the comment is moved onto it.  Measured on the
+# 42 comments that were detached on 2026-12-27: 13 placed, none of them wrongly.
+MIN_SIMILARITY = 0.6
+MIN_LEAD = 0.2
 
-    The id is ``digest-occurrence``.  The digest is the block's *text*: a block
-    with that digest holds exactly the text the comment was written about, so
-    matching on the digest can never place a comment on other text.  The
-    occurrence number is not identity in the same sense — it says only how many
-    identical blocks came before this one when the comment was written, which
-    changes when a copy is inserted above or an earlier copy is deleted.  So the
-    digest decides, and the occurrence number is demoted to a last-resort
-    tiebreak between blocks that are already byte-identical.
+# Fewer words than this name no block on their own: "the end" is everywhere.
+MIN_WORDS = 4
 
-    - one block carries the digest: it is the answer, whatever its occurrence
-      number now is.  This is the delete-an-earlier-copy case, where the
-      comment's own text is plainly still in the file and only the numbering
-      moved.
-    - several carry it, and the comment was written with a context: the copy
-      whose context still matches is the copy its author chose.
-    - several carry it and the context matches none or more than one of them
-      (an adjacent run shares a context, and a legacy row has none at all):
-      fall back to the stored occurrence number, exactly as before #467.
 
-    Returning ``None`` means the text is gone from the document, which is what
-    ``detached`` reports.  A fallback that answered "some block with different
-    text" instead is the failure this whole scheme exists to prevent.
+def _words(text: str | None) -> list[str]:
+    """The words of *text*, without its markup, case or line breaks."""
+    return re.findall(r"\w+", (text or "").lower())
+
+
+def _similarity(words: list[str], other: list[str], floor: float) -> float:
+    """How alike two word lists are, 0 to 1; 0 for anything below *floor*.
+
+    ``ratio()`` is slow, and a table can hold thousands of records, so its cheap
+    upper bound rules most blocks out first.
     """
-    stored = c.get("block_id")
-    if not stored:
-        return None
-    candidates = by_digest.get(stored.rsplit("-", 1)[0], [])
-    if len(candidates) == 1:
-        return candidates[0]
-    if len(candidates) > 1:
-        context = c.get("block_context")
+    matcher = difflib.SequenceMatcher(None, words, other, autojunk=False)
+    return 0.0 if matcher.quick_ratio() < floor else matcher.ratio()
+
+
+def _digest_of(row: dict) -> str | None:
+    """The hash of a block's text, from the ``block_id`` of a block or a comment."""
+    return row["block_id"] and row["block_id"].partition("-")[0]
+
+
+class _BlockFinder:
+    """Finds the block of one document that a stored comment is about.
+
+    Every read surface and the create route ask this, so they cannot disagree
+    about where a comment is (#473 item 3).  *comment_by_id* answers for the
+    comments a reply hangs under, and gives ``None`` for an id it does not know.
+    """
+
+    def __init__(self, blocks: list[dict], comment_by_id):
+        self._blocks = blocks
+        self._comment_by_id = comment_by_id
+        self._by_id = {b["block_id"]: b for b in blocks}
+        self._by_digest: dict[str, list[dict]] = {}
+        for b in blocks:
+            self._by_digest.setdefault(_digest_of(b), []).append(b)
+
+    @functools.cached_property
+    def _block_words(self) -> list[list[str]]:
+        return [_words(b["raw"]) for b in self._blocks]
+
+    def find(self, comment: dict) -> tuple[dict | None, bool]:
+        """``(block, edited)`` for *comment*; the first rule that answers wins.
+
+        1. The block whose text is unchanged.
+        2. The one block that contains the quote.
+        3. The block most similar to the anchor text.
+
+        ``edited`` is true for rules 2 and 3, where the block no longer reads as
+        it did.  ``(None, False)`` means the comment is *detached*: its text is
+        gone, and it is drawn under no block (DR-26).  A wrong block costs the
+        reader more than a detached comment that shows its original text, so
+        rules 2 and 3 give no answer when a second block comes close.
+
+        It is also the answer for a row with no ``block_id``, which only has a
+        line.  Naming a block from a line number would be a guess.
+        """
+        if not comment.get("block_id"):
+            return None, False
+        comment = self._searched_for(comment)
+        block = self._unchanged(comment)
+        if block is not None:
+            return block, False
+        block = self._quoting(comment) or self._most_similar(comment)
+        return block, block is not None
+
+    def _searched_for(self, comment: dict) -> dict:
+        """The comment whose quote and anchor text place *comment*: often itself.
+
+        A reply with no quote to search for, written on the same text as its
+        parent, is about what the parent is about.  Were it searched for on its own, a
+        paragraph split in two could put "agreed, change it" on the half that
+        nobody asked to change.
+        """
+        seen = set()
+        while (
+            len(_words(comment.get("quote"))) < MIN_WORDS
+            and comment["id"] not in seen
+        ):
+            seen.add(comment["id"])
+            parent_id = comment.get("parent_id")
+            parent = self._comment_by_id(parent_id) if parent_id else None
+            if parent is None or _digest_of(parent) != _digest_of(comment):
+                break
+            comment = parent
+        return comment
+
+    def _unchanged(self, comment: dict) -> dict | None:
+        """The block that a comment's stored id names (#467).
+
+        The id is ``digest-occurrence``.  The digest is the block's *text*, so
+        matching on it can never place a comment on other text.  The occurrence
+        number only says how many identical blocks came before this one when the
+        comment was written.  That changes when a copy is inserted or deleted
+        above, so it is the last-resort tiebreak between identical blocks.
+
+        - one block carries the digest: it is the answer, whatever its
+          occurrence number now is.
+        - several carry it, and the comment was written with a context: the copy
+          whose context still matches is the copy its author chose.
+        - several carry it and the context matches none or more than one of them
+          (an adjacent run shares a context, and a legacy row has none at all):
+          fall back to the stored occurrence number.
+        """
+        candidates = self._by_digest.get(_digest_of(comment), [])
+        if len(candidates) == 1:
+            return candidates[0]
+        context = comment.get("block_context")
         if context is not None:
             matches = [b for b in candidates if b["block_context"] == context]
             if len(matches) == 1:
                 return matches[0]
-    return by_id.get(stored)
+        return self._by_id.get(comment["block_id"])
+
+    def _quoting(self, comment: dict) -> dict | None:
+        """The one block that still holds the words the reviewer selected."""
+        quote = _words(comment.get("quote"))
+        if len(quote) < MIN_WORDS:
+            return None
+        phrase = f" {' '.join(quote)} "
+        holders = [
+            block
+            for block, words in zip(self._blocks, self._block_words)
+            if phrase in f" {' '.join(words)} "
+        ]
+        return holders[0] if len(holders) == 1 else None
+
+    def _most_similar(self, comment: dict) -> dict | None:
+        """The block most like the anchor text, if it is clearly the most like it."""
+        anchor = _words(comment.get("anchor_text"))
+        if not anchor:
+            return None
+        needed = MIN_SIMILARITY if len(anchor) >= MIN_WORDS else 1.0
+        # A block below this can neither win nor be close enough to the winner.
+        floor = needed - MIN_LEAD
+        scores = [_similarity(anchor, words, floor) for words in self._block_words]
+        runner_up, best = sorted([0.0, 0.0, *scores])[-2:]
+        lead = best - runner_up
+        # `isclose`, because 1.0 less 0.8 comes to a hair under 0.2.
+        if best < needed or (lead < MIN_LEAD and not math.isclose(lead, MIN_LEAD)):
+            return None
+        return self._blocks[scores.index(best)]
 
 
-def _rendered_block_of(comment: dict, target: Path) -> dict | None:
-    """The block *comment* is displayed on in *target* as it is on disk now.
-
-    The answer ``_resolve_comment_blocks()`` reaches for the view, for a single
-    row and without the migration or the backfill it does on the way.  Asking it
-    this way is what keeps the create route and the read path from disagreeing
-    about which block a comment is on (#473 item 3).
-
-    ``None`` when the comment is *detached*: its text is gone from the document,
-    and the view draws it under no block (DR-26).
-
-    ``None`` too for a row carrying no ``block_id``.  The read path *invents* an
-    identity for such a row and backfills it, and a create-time guard that
-    refused on an invented one would be guessing block identity from a line
-    number, which is the mistake Phase 1 exists to avoid.
-
-    And ``None`` for an unreadable file, which has no placement to compare
-    against.
-    """
-    if not comment.get("block_id"):
-        return None
+def _finder_for(conn, target: Path) -> _BlockFinder:
+    """A finder over *target* as it is on disk; an unreadable file has no blocks."""
     try:
         source = target.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return None
-    blocks = _anchor_blocks(source, target)
-    by_digest: dict[str, list[dict]] = {}
-    for b in blocks:
-        by_digest.setdefault(b["block_id"].rsplit("-", 1)[0], []).append(b)
-    return _matching_block(comment, {b["block_id"]: b for b in blocks}, by_digest)
+        blocks = []
+    else:
+        blocks = _anchor_blocks(source, target)
+    return _BlockFinder(blocks, functools.partial(get_comment, conn))
 
 
 def _new_comment_anchor(
@@ -921,7 +894,7 @@ def _new_comment_anchor(
     )
     if parent_id:
         parent = get_comment(conn, thread_on)
-        if parent["block_id"] and _rendered_block_of(parent, target) is None:
+        if parent["block_id"] and _finder_for(conn, target).find(parent)[0] is None:
             return {
                 "parent_id": thread_on,
                 **{column: parent[column] for column in (
@@ -945,128 +918,77 @@ def _new_comment_anchor(
 
 
 def _resolve_comment_blocks(
-    conn, comments: list[dict], blocks: list[dict], target: Path, total_lines: int
+    comments: list[dict], blocks: list[dict], total_lines: int
 ) -> dict[int, int | None]:
-    """Anchor each comment to a block, and say which one (by start line).
+    """Place each comment in the document, and say on which block (by start line).
 
-    ``None`` for a detached comment, which is on no block.
+    Placement is written onto the comment dicts and never to the database, so
+    each read starts from what was recorded when the comment was written.
 
-    Resolution order (#465):
-
-    1. ``block_id`` match against the current render (see ``_matching_block()``
-       for how one of several identical blocks is chosen) — survives the block
-       being moved, and works on dirty trees and non-git roots, where the blame
-       migration cannot run at all;
-    2. for a row that has no ``block_id``, the line the ``anchor_commit``
-       reverse-blame migration (#406) followed it to, else the stored one.
-
-    The blame migration runs first because it is the one step that *persists*:
-    it owns the stored anchor, as it has since #406.  A block-id match then
-    overrides where the comment is shown, placing it at the block's current
-    start plus its in-block offset — display only, so a dirty tree still serves
-    the stored anchors it did before.
-
-    **When the two disagree, the stored line wins.**  Blame is evidence: it
-    followed the real text through a real commit.  The offset is an estimate,
-    and an estimate that resolves to no line of the block it names has been
-    invalidated by something — so it is discarded rather than clamped into
-    range, and the comment keeps the line blame gave it.  Overruling correct
-    evidence with a guess and reporting the result as attached is the worst of
-    both; ``detached`` is what says an anchor was genuinely lost.
-
-    A comment whose ``block_id`` matches nothing is *detached*: its text is gone.
-    It is never dropped, and never put on whatever text now sits at its line
-    (DR-26).  It comes back with no lines and no block, and its ``anchor_text``
-    is what says what it was about.
-
-    A row that had no ``block_id`` and resolved by line gets one written back,
-    so the DB self-heals as files are viewed — but only when the served file is
-    not a dirty tracked file.  There the blame migration has not run, so the
-    stored line may already have drifted, and a block id written from it would
-    outrank blame forever and cement the drift.
+    - ``_BlockFinder`` names the block.  A comment on unchanged text keeps its
+      place inside the block.  One on edited text is on the whole block, because
+      a line offset into the old wording says nothing about the new one.
+    - A comment it finds no block for is *detached*.  It is never dropped, and
+      never put on whatever text now sits at its line (DR-26).  It comes back
+      with no lines and no block (``None`` here), and its ``anchor_text`` is what
+      says what it was about.
+    - A row with no ``block_id`` keeps its stored line.  It is not given an id:
+      nothing says that the text at that line is still what it was about.
     """
-    by_id = {b["block_id"]: b for b in blocks}
-    by_digest: dict[str, list[dict]] = {}
-    for b in blocks:
-        by_digest.setdefault(b["block_id"].rsplit("-", 1)[0], []).append(b)
+    finder = _BlockFinder(blocks, {c["id"]: dict(c) for c in comments}.get)
     group_of: dict[int, int | None] = {}
-    unmatched: list[dict] = []
-    # Shells out to git, so it is answered at most once per view and only if a
-    # row actually needs backfilling — in the steady state, where every comment
-    # already carries an id, the question is never asked.
-    backfill_blocked: bool | None = None
 
     for c in comments:
-        block = _matching_block(c, by_id, by_digest)
-        if block is None:
-            unmatched.append(c)
-            continue
-        # Move the reported range with the block, keeping its length: a range
-        # may span several blocks, and truncating it to the anchor block would
-        # silently shrink what the comment claims to be about.
-        #
-        # The comment is placed from the block's *current* start plus the offset
-        # it was written at, rather than by shifting its stored line.  The stored
-        # line is not a fixed reference: `_migrate_comment_anchors()` above has
-        # already moved it for a committed edit, so shifting it again would count
-        # that displacement twice.  Rows written before the offset existed have
-        # none to place by, and rows whose offset names no line of this block no
-        # longer describe a position in it; both keep their migrated line as-is.
-        offset = c.get("block_offset")
-        within = raw_offset(block["raw"], offset) if offset is not None else None
-        if within is not None:
-            # `within` indexes a line of this block, so the start is inside it
-            # and inside the file by construction — no clamping needed.  The end
-            # still needs one: a range may span several blocks, and it keeps its
-            # length rather than being truncated to the anchor block, because
-            # shrinking it would misstate what the comment is about.
-            span = max(c["line_end"] - c["line_start"], 0)
-            start = block["start_line"] + within
-            c["line_start"] = start
-            c["line_end"] = min(start + span, max(total_lines, start))
-        c["detached"] = False
-        group_of[c["id"]] = block["start_line"]
-
-    for c in unmatched:
-        c["detached"] = bool(c.get("block_id"))
+        block, c["edited"] = finder.find(c)
+        c["detached"] = block is None and bool(c.get("block_id"))
         if c["detached"]:
             c["line_start"] = c["line_end"] = None
             group_of[c["id"]] = None
-            continue
-        block = _block_at_line(blocks, c["line_start"])
-        if block is None:
-            # No block at this line: past the end of the file, or between
-            # blocks.  Its line is all this row has, so keep it visible there.
-            group_of[c["id"]] = _nearest_block_start(blocks, c["line_start"])
+        elif block is None:
+            # Its line is all this row has.  The line can be between blocks, or
+            # one the file has since lost, which the reader cannot scroll to
+            # (#468), so it is clamped, but only after the group is taken.
+            on = _block_at_line(blocks, c["line_start"])
+            group_of[c["id"]] = (
+                on["start_line"] if on
+                else _nearest_block_start(blocks, c["line_start"])
+            )
+            c["line_start"] = max(1, min(c["line_start"], total_lines))
+            c["line_end"] = max(c["line_start"], min(c["line_end"], total_lines))
         else:
             group_of[c["id"]] = block["start_line"]
-            if backfill_blocked is None:
-                backfill_blocked = _is_tracked_and_dirty(target)
-            if not backfill_blocked:
-                offset = normalized_offset(
-                    block["raw"], c["line_start"] - block["start_line"]
+            if c["edited"]:
+                c["line_start"], c["line_end"] = block["start_line"], block["end_line"]
+                continue
+            # A row written before the offset existed has none to place by, and
+            # an offset that names no line of this block no longer describes a
+            # position in it; both keep their stored line.
+            offset = c.get("block_offset")
+            within = raw_offset(block["raw"], offset) if offset is not None else None
+            if within is not None:
+                # A range may span several blocks, so it keeps its length rather
+                # than being truncated to this one: shrinking it would misstate
+                # what the comment is about.  Its end can therefore pass the end
+                # of the file, and is clamped; its start cannot.
+                span = max(c["line_end"] - c["line_start"], 0)
+                c["line_start"] = block["start_line"] + within
+                c["line_end"] = min(
+                    c["line_start"] + span, max(total_lines, c["line_start"])
                 )
-                set_comment_block_id(
-                    conn,
-                    c["id"],
-                    block["block_id"],
-                    offset,
-                    block_context=block["block_context"],
-                    anchor_text=block["raw"],
-                )
-                c["block_id"] = block["block_id"]
-                c["block_offset"] = offset
-                c["block_context"] = block["block_context"]
-                c["anchor_text"] = block["raw"]
-        # Nothing on this path moves a stale line, so it can still name a line
-        # the file has since lost — `L7` of a 3-line file, which the reader
-        # cannot scroll to (#468).  Clamped last, so the group and the backfill
-        # offset are still derived from the line as stored: the clamp governs
-        # what is reported, not where the comment is thought to belong.
-        c["line_start"] = max(1, min(c["line_start"], total_lines))
-        c["line_end"] = max(c["line_start"], min(c["line_end"], total_lines))
 
     return group_of
+
+
+def _comments_on_file(conn, path: str, file_path: Path) -> list[dict]:
+    """*path*'s comments, by ``file_path``, the stable identity across edits (#404).
+
+    With the legacy rows (``file_path`` NULL) that match the current content id.
+    """
+    return list_comments_by_path(conn, path) + [
+        c
+        for c in list_comments(conn, derive_file_id(str(file_path)))
+        if c["file_path"] is None
+    ]
 
 
 def _placed_comments(
@@ -1092,23 +1014,8 @@ def _placed_comments(
     and each one's containing block start line, which only the view uses.  A
     detached comment has neither: its lines and its block are ``None``.
     """
-    # Look up comments by file_path — the stable identity across edits (#404).
-    # Merge in legacy rows (file_path IS NULL) that match the current content
-    # id, deduped by comment id.
-    comments = list_comments_by_path(conn, path)
-    seen_ids = {c["id"] for c in comments}
-    legacy = [
-        c
-        for c in list_comments(conn, derive_file_id(str(file_path)))
-        if c["file_path"] is None and c["id"] not in seen_ids
-    ]
-    comments = comments + legacy
-
-    # The blame migration (#406) first, so a row with no block_id is placed by
-    # the line it moved to.
-    _migrate_comment_anchors(conn, comments, file_path, total_lines)
-    group_of = _resolve_comment_blocks(conn, comments, blocks, file_path, total_lines)
-    return comments, group_of
+    comments = _comments_on_file(conn, path, file_path)
+    return comments, _resolve_comment_blocks(comments, blocks, total_lines)
 
 
 # ── Routes ──────────────────────────────────────────────────────────────

@@ -81,11 +81,15 @@ def cmd_list(args: argparse.Namespace) -> None:
                 loc = f"L{c['line_start']}"
                 if c["line_end"] != c["line_start"]:
                     loc += f"-{c['line_end']}"
+            # Its block no longer reads as it did when this was written, so the
+            # old text is printed here too (DR-27).
+            edited = c.get("edited")
+            edited_tag = " [EDITED]" if edited else ""
             resolved = " [RESOLVED]" if c.get("resolved") else ""
             reply = " (reply)" if c.get("parent_id") else ""
-            print(f"#{c['id']} {c['author']} {loc}{resolved}{reply}  "
+            print(f"#{c['id']} {c['author']} {loc}{edited_tag}{resolved}{reply}  "
                   f"{c['created_at'][:16]}")
-            if detached and c.get("anchor_text"):
+            if (detached or edited) and c.get("anchor_text"):
                 for line in c["anchor_text"].split("\n"):
                     print(f"  | {line}")
             # The span the reviewer selected (DR-7). Without it an agent

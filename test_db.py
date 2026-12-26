@@ -2,7 +2,6 @@
 
 import sqlite3
 import tempfile
-import typing
 from pathlib import Path
 
 import pytest
@@ -16,7 +15,6 @@ from db import (
     list_comments,
     resolve_comment,
     set_comment_anchor_text,
-    set_comment_block_id,
     unresolve_comment,
 )
 
@@ -270,58 +268,6 @@ class TestBlockId:
     def test_block_id_defaults_to_null(self, conn):
         assert _make_comment(conn)["block_id"] is None
 
-    def test_set_comment_block_id_backfills(self, conn):
-        c = _make_comment(conn)
-        set_comment_block_id(conn, c["id"], "0011223344556677-1", 9)
-        after = get_comment(conn, c["id"])
-        assert after["block_id"] == "0011223344556677-1"
-        assert after["block_offset"] == 9, (
-            "the id without the offset it was resolved at cannot place a comment "
-            "inside its block"
-        )
-
-    def test_set_comment_block_id_leaves_anchor_untouched(self, conn):
-        """Backfill is bookkeeping: it must not move the comment or its anchor."""
-        c = _make_comment(conn, line_start=10, line_end=12, anchor_commit="deadbeef")
-        set_comment_block_id(conn, c["id"], "0011223344556677-1", 9)
-        after = get_comment(conn, c["id"])
-        assert (after["line_start"], after["line_end"]) == (10, 12)
-        assert after["anchor_commit"] == "deadbeef"
-        assert after["updated_at"] == c["updated_at"]
-
-    def test_backfill_stores_a_missing_offset_as_null(self, conn):
-        """A block that normalizes to nothing has no line to name.
-
-        ``normalized_offset()`` returns None for exactly that block, and the
-        server backfill hands its result straight to this function
-        (``_resolve_comment_blocks`` in server.py).  The row must still learn
-        its ``block_id`` — the id is what places the comment, the offset only
-        says how far in — so a missing offset is stored as NULL rather than
-        being coerced to 0, which would be a real offset meaning "first line".
-        """
-        c = _make_comment(conn)
-        set_comment_block_id(conn, c["id"], "0011223344556677-1", None)
-        after = get_comment(conn, c["id"])
-        assert after["block_id"] == "0011223344556677-1"
-        assert after["block_offset"] is None
-
-    def test_backfill_offset_annotation_admits_none(self):
-        """The signature has to admit the None its only caller can pass.
-
-        Storing NULL works whatever the annotation says — Python does not
-        enforce it — so this is the assertion that catches the mismatch a
-        reader or a type checker would trip over: ``create_comment`` already
-        declares ``block_offset: int | None``, and a caller trusting ``int``
-        here would guard against a value the backfill legitimately produces.
-        """
-        hints = typing.get_type_hints(set_comment_block_id)
-        assert set(typing.get_args(hints["block_offset"])) == {int, type(None)}, (
-            "set_comment_block_id declares block_offset as "
-            f"{hints['block_offset']!r}, but the backfill in server.py passes "
-            "normalized_offset(), which is None for a block that normalizes "
-            "to nothing"
-        )
-
     def test_migration_adds_block_id_to_existing_table(self):
         """A live comments.db predating #465 gains the column, keeps its rows."""
         with tempfile.TemporaryDirectory() as td:
@@ -387,15 +333,6 @@ class TestBlockContext:
     def test_block_context_defaults_to_null(self, conn):
         """Legacy rows have none, and must keep resolving by occurrence."""
         assert _make_comment(conn)["block_context"] is None
-
-    def test_backfill_writes_the_context_with_the_id(self, conn):
-        c = _make_comment(conn)
-        set_comment_block_id(
-            conn, c["id"], "0011223344556677-1", 9, block_context="aabbccddeeff0011"
-        )
-        after = get_comment(conn, c["id"])
-        assert after["block_id"] == "0011223344556677-1"
-        assert after["block_context"] == "aabbccddeeff0011"
 
     def test_migration_adds_block_context_to_existing_table(self):
         """A live comments.db predating #467 gains the column, keeps its rows."""
@@ -511,13 +448,6 @@ class TestAnchorText:
     def test_anchor_text_defaults_to_null(self, conn):
         c = _make_comment(conn)
         assert get_comment(conn, c["id"])["anchor_text"] is None
-
-    def test_block_id_backfill_stores_the_text_it_was_derived_from(self, conn):
-        c = _make_comment(conn)
-        set_comment_block_id(
-            conn, c["id"], "0011223344556677-1", 0, anchor_text="The paragraph."
-        )
-        assert get_comment(conn, c["id"])["anchor_text"] == "The paragraph."
 
     def test_migration_adds_anchor_text_and_keeps_old_rows(self, conn):
         c = _make_comment(conn, body="keep me", block_id="abcdef0123456789-1")

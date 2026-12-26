@@ -1,13 +1,6 @@
-"""Tests for list_comments CLI — cross-version comment listing with git blame line mapping.
+"""Tests for the list_comments CLI, which lists a file's comments across versions.
 
-Uses a temporary git repo + temporary comments.db to exercise:
-- Comment on current working-tree blob passes through with stored line unchanged
-- Comment anchored to an OLD blob translates to the correct CURRENT line via git blame
-- A deleted line maps to 'removed'
-- Untracked/content-hash fallback works
-- --repo resolution works
-- --json output mode
-- --open-only filtering
+Uses a temporary git repo and a temporary comments.db.
 """
 
 import subprocess
@@ -89,100 +82,8 @@ class TestCurrentVersionPassthrough:
         c = results[0]
         assert c["current_line_start"] == 2
         assert c["current_line_end"] == 3
-        assert c["status"] != "removed"
+        assert c["status"] == "current"
         assert c["body"] == "comment on current version"
-
-
-class TestOldVersionLineTranslation:
-    """Comments anchored to older blobs are forward-mapped via git blame."""
-
-    def test_shifted_lines(self, temp_repo, temp_db):
-        db_path, conn = temp_db
-        # Version 1: 5 lines
-        doc = temp_repo / "doc.md"
-        doc.write_text("line1\nline2\nline3\nline4\nline5\n")
-        _run_git(temp_repo, "add", "doc.md")
-        _run_git(temp_repo, "commit", "-m", "v1")
-
-        old_blob = _blob_id(temp_repo, doc)
-
-        # Add comment on line 3 in the old version
-        create_comment(conn, file_id=old_blob, line_start=3, line_end=3,
-                       author="bob", body="comment on old line 3")
-
-        # Version 2: insert 2 lines at the top, pushing old line 3 -> line 5
-        doc.write_text("new1\nnew2\nline1\nline2\nline3\nline4\nline5\n")
-        _run_git(temp_repo, "add", "doc.md")
-        _run_git(temp_repo, "commit", "-m", "v2 - insert lines at top")
-
-        results = collect_comments(
-            file_path=str(doc), repo=str(temp_repo), db_path=str(db_path)
-        )
-        assert len(results) == 1
-        c = results[0]
-        assert c["current_line_start"] == 5, f"Expected line 5, got {c['current_line_start']}"
-        assert c["status"] != "removed"
-
-    def test_multiple_versions(self, temp_repo, temp_db):
-        """Comment from version 1 should forward-map through multiple commits."""
-        db_path, conn = temp_db
-        doc = temp_repo / "doc.md"
-
-        # V1
-        doc.write_text("aaa\nbbb\nccc\n")
-        _run_git(temp_repo, "add", "doc.md")
-        _run_git(temp_repo, "commit", "-m", "v1")
-        v1_blob = _blob_id(temp_repo, doc)
-
-        create_comment(conn, file_id=v1_blob, line_start=2, line_end=2,
-                       author="carol", body="comment on bbb")
-
-        # V2: insert at top
-        doc.write_text("xxx\naaa\nbbb\nccc\n")
-        _run_git(temp_repo, "add", "doc.md")
-        _run_git(temp_repo, "commit", "-m", "v2")
-
-        # V3: insert more at top
-        doc.write_text("yyy\nxxx\naaa\nbbb\nccc\n")
-        _run_git(temp_repo, "add", "doc.md")
-        _run_git(temp_repo, "commit", "-m", "v3")
-
-        results = collect_comments(
-            file_path=str(doc), repo=str(temp_repo), db_path=str(db_path)
-        )
-        assert len(results) == 1
-        c = results[0]
-        # bbb started at line 2, shifted to 3 in v2, then to 4 in v3
-        assert c["current_line_start"] == 4
-
-
-class TestDeletedLines:
-    """Lines deleted in a later version should be marked 'removed'."""
-
-    def test_deleted_line_marked_removed(self, temp_repo, temp_db):
-        db_path, conn = temp_db
-        doc = temp_repo / "doc.md"
-
-        # V1: 3 lines
-        doc.write_text("keep1\ndelete_me\nkeep2\n")
-        _run_git(temp_repo, "add", "doc.md")
-        _run_git(temp_repo, "commit", "-m", "v1")
-        v1_blob = _blob_id(temp_repo, doc)
-
-        create_comment(conn, file_id=v1_blob, line_start=2, line_end=2,
-                       author="dave", body="comment on deleted line")
-
-        # V2: remove line 2
-        doc.write_text("keep1\nkeep2\n")
-        _run_git(temp_repo, "add", "doc.md")
-        _run_git(temp_repo, "commit", "-m", "v2 - remove line")
-
-        results = collect_comments(
-            file_path=str(doc), repo=str(temp_repo), db_path=str(db_path)
-        )
-        assert len(results) == 1
-        c = results[0]
-        assert c["status"] == "removed"
 
 
 class TestUntrackedFallback:
@@ -389,37 +290,7 @@ class TestFilePathFastPath:
         c = results[0]
         assert c["body"] == "fast path comment"
         assert c["current_line_start"] == 2
-        assert c["status"] != "removed"
-
-    def test_fast_path_with_line_translation(self, temp_repo, temp_db):
-        """Comments found via file_path from an older version still get line translation."""
-        db_path, conn = temp_db
-        doc = temp_repo / "doc.md"
-
-        # V1
-        doc.write_text("aaa\nbbb\nccc\n")
-        _run_git(temp_repo, "add", "doc.md")
-        _run_git(temp_repo, "commit", "-m", "v1")
-        v1_blob = _blob_id(temp_repo, doc)
-
-        # Comment on line 2 (bbb) with file_path stored
-        create_comment(conn, file_id=v1_blob, line_start=2, line_end=2,
-                       author="bob", body="comment on bbb",
-                       file_path="doc.md")
-
-        # V2: insert at top, pushing bbb to line 3
-        doc.write_text("xxx\naaa\nbbb\nccc\n")
-        _run_git(temp_repo, "add", "doc.md")
-        _run_git(temp_repo, "commit", "-m", "v2")
-
-        results = collect_comments(
-            file_path=str(doc), repo=str(temp_repo), db_path=str(db_path)
-        )
-        assert len(results) == 1
-        c = results[0]
-        assert c["current_line_start"] == 3
-        assert c["status"] != "removed"
-
+        assert c["status"] == "current"
 
 class TestFilePathNullFallback:
     """Legacy rows with file_path=NULL should still be found via blob-enumeration walk."""
@@ -500,7 +371,6 @@ class TestPlacedByBlock:
     def test_a_rewritten_block_detaches_the_comment(self, temp_repo, temp_db):
         db_path, conn = temp_db
         doc, row = self._comment(temp_repo, conn)
-        # The second line survives, so blame alone still finds the range's end.
         doc.write_text("# Title\n\nfirst paragraph\n\nreworded,\nsecond line\n")
         _run_git(temp_repo, "commit", "-am", "v2")
         [c] = self._collect(temp_repo, db_path, doc)
@@ -519,17 +389,42 @@ class TestPlacedByBlock:
         assert c["anchor_text"] == "target paragraph,\nsecond line"
 
     def test_a_moved_block_is_followed_on_a_dirty_tree(self, temp_repo, temp_db):
-        """Blame cannot see an uncommitted move; the block id can."""
         db_path, conn = temp_db
         doc, row = self._comment(temp_repo, conn, line=6)
         doc.write_text("new intro\n\n" + self.V1)
         [c] = self._collect(temp_repo, db_path, doc)
         assert c["status"] == "mapped"
         assert (c["current_line_start"], c["current_line_end"]) == (8, 8)
+        assert (c["original_line_start"], c["original_line_end"]) == (6, 6)
+        assert c["original_commit"] == row["anchor_commit"][:8]
+        assert "(was L6 @ " in format_text([c], "doc.md")
 
     def test_an_untouched_file_is_current(self, temp_repo, temp_db):
         db_path, conn = temp_db
         doc, row = self._comment(temp_repo, conn)
+        [c] = self._collect(temp_repo, db_path, doc)
+        assert (c["status"], c["current_line_start"]) == ("current", 5)
+        assert c["original_commit"] is None
+
+    @pytest.mark.parametrize("file_path", ["doc.md", None])
+    def test_an_edited_block_is_found_and_printed_with_its_old_text(
+        self, temp_repo, temp_db, file_path
+    ):
+        db_path, conn = temp_db
+        doc, row = self._comment(temp_repo, conn, file_path=file_path)
+        doc.write_text("# Title\n\ntarget paragraph,\nthe second line\n")
+        [c] = self._collect(temp_repo, db_path, doc)
+        assert c["status"] == "edited"
+        assert (c["current_line_start"], c["current_line_end"]) == (3, 4)
+        lines = format_text([c], "doc.md").splitlines()
+        assert lines[3] == "--- L3-4 ---"
+        assert lines[4].startswith(f"  #{row['id']} by a [EDITED]")
+        assert lines[5:] == ["    | target paragraph,", "    | second line", "    b"]
+
+    def test_a_row_with_no_block_id_keeps_its_line(self, temp_repo, temp_db):
+        db_path, conn = temp_db
+        doc, row = self._comment(temp_repo, conn, block_id=None)
+        doc.write_text("intro\n\n" + self.V1)
         [c] = self._collect(temp_repo, db_path, doc)
         assert (c["status"], c["current_line_start"]) == ("current", 5)
 
@@ -551,12 +446,38 @@ class TestPlacedByBlock:
         assert c["status"] == "detached"
         assert c["anchor_text"] == "target paragraph,\nsecond line"
 
+    def test_a_deleted_file_lists_a_row_with_no_block_id(self, temp_repo, temp_db):
+        """A comment on a blank line has no block id, and must not hide the rest."""
+        db_path, conn = temp_db
+        doc, lost = self._comment(temp_repo, conn)
+        blank = create_comment(
+            conn, file_id=lost["file_id"], file_path="doc.md", line_start=2,
+            line_end=2, author="a", body="on the blank line",
+        )
+        doc.unlink()
+        listed = self._collect(temp_repo, db_path, doc)
+        assert [c["id"] for c in listed] == [blank["id"], lost["id"]]
+
+    def test_open_only_places_a_reply_by_its_resolved_parent(self, temp_repo, temp_db):
+        from db import resolve_comment
+
+        db_path, conn = temp_db
+        doc, root = self._comment(temp_repo, conn, quote="target paragraph second line")
+        doc, reply = self._comment_on(temp_repo, conn, doc, 5, parent_id=root["id"])
+        resolve_comment(conn, root["id"])
+        doc.write_text("Here the target paragraph, second line and all, is one of many.\n")
+        [c] = collect_comments(
+            file_path=str(doc), repo=str(temp_repo), db_path=str(db_path),
+            include_resolved=False,
+        )
+        assert (c["id"], c["status"]) == (reply["id"], "edited")
+
     def test_detached_comments_are_printed_last_with_their_text(
         self, temp_repo, temp_db
     ):
         db_path, conn = temp_db
         doc, lost = self._comment(temp_repo, conn)
-        _, kept = self._comment_on_first(temp_repo, conn, doc)
+        _, kept = self._comment_on(temp_repo, conn, doc, 3)
         doc.write_text("# Title\n\nfirst paragraph\n\nreworded\n")
         _run_git(temp_repo, "commit", "-am", "v2")
         results = self._collect(temp_repo, db_path, doc)
@@ -569,11 +490,11 @@ class TestPlacedByBlock:
         ]
         assert not any("first paragraph" in line for line in lines)
 
-    def _comment_on_first(self, repo, conn, doc):
+    def _comment_on(self, repo, conn, doc, line, **over):
         from server import _block_anchor_for_new_comment
 
         return doc, create_comment(
-            conn, file_id=_blob_id(repo, doc), file_path="doc.md", line_start=3,
-            line_end=3, author="a", body="kept",
-            **_block_anchor_for_new_comment(doc, 3),
+            conn, file_id=_blob_id(repo, doc), file_path="doc.md", line_start=line,
+            line_end=line, author="a", body="kept",
+            **_block_anchor_for_new_comment(doc, line), **over,
         )

@@ -100,26 +100,35 @@ thread instead of starting a second one. Each comment can be resolved and unreso
 
 The interesting part is where a comment goes when the document changes. Every block carries a
 `block_id` derived from its own normalized source plus an occurrence index, and that id is stored
-with the comment. On every read, the `block_id` is matched against the blocks of the file as it is
-on disk now, and the comment is placed on the block that matches.
+with the comment. On every read, the comment is looked for in the file as it is on disk now. The
+first rule that answers wins:
 
-A comment whose `block_id` matches no block is **detached**: its text has been edited or removed. It
-is never put on whatever text is at its old line. It has no `line_start` and no `line_end`, and it is
-listed in a section above the document with the text it was written about. It can be answered and
-resolved there. A reply to a detached comment takes its parent's anchor, so the thread stays together.
+1. The block with the same text, by `block_id`.
+2. The one block that contains the comment's `quote`. The quote needs at least 4 words.
+3. The block most similar to `anchor_text`, the source of the block as it was when the comment was
+   written. It must share at least 0.6 of its words, by difflib's ratio, and lead the second-best
+   block by 0.2. A text under 4 words must match every word.
 
-A row with no `block_id` is placed by its line instead, and is never detached. The `anchor_commit`
-reverse-blame migration walks git history to find where the line went. It is skipped when the file is
-untracked or the tree is dirty, and then the stored line is used. A comment posted on a line in no
-block, such as a blank line between two blocks, has no `block_id` either. It is shown on the nearest
-block above its line, or on the first block when there is none.
+A comment placed by rule 2 or 3 is **edited**. It is on the whole block, and its card has an "edited"
+badge and shows the original text. Commenting on that block answers it.
 
-The web view and `GET /api/comments` place comments through the same code, and so does
-`list_comments.py` for every comment that has a `block_id`.
+A comment that no rule places is **detached**: its text is gone, or two blocks match it about as
+well. It is never put on whatever text is at its old line. It has no `line_start` and no `line_end`,
+and it is listed in a section above the document with the text it was written about. It can be
+answered and resolved there. A reply to a detached comment takes its parent's anchor.
 
-A comment also keeps `anchor_text`, the source of its block as it was when the comment was written.
-That is the text the detached section shows. Comments written before the column existed have none until it is filled
-in from the current file or from the file's git history:
+A reply written on the same text as its parent is placed where its parent is, so an edit does not
+take a thread apart. A reply with its own quote of 4 or more words is looked for by that quote.
+
+A comment posted on a line in no block, such as a blank line between two blocks, has no `block_id`.
+Neither do rows older than the column. Such a comment keeps its stored line and is never detached. It
+is shown on the nearest block above its line, or on the first block when there is none.
+
+The web view, `GET /api/comments` and `list_comments.py` place comments through the same code.
+Placement is worked out on each read and never written back.
+
+Comments written before the `anchor_text` column existed have none until it is filled in from the
+current file or from the file's git history:
 
 ```bash
 python backfill_anchor_text.py path/to/docs --db comments.db --dry-run   # report only
@@ -173,7 +182,7 @@ curl 'http://127.0.0.1:28080/api/comments?path=notes/design.md'
 ```
 
 Each entry carries `id`, `file_id`, `file_path`, `line_start`, `line_end`, `author`, `body`,
-`parent_id`, `resolved`, `created_at`, `updated_at`, `detached`, and the anchoring fields
+`parent_id`, `resolved`, `created_at`, `updated_at`, `edited`, `detached`, and the anchoring fields
 `block_id`, `block_offset`, `block_context`, `anchor_commit`, `anchor_text` and `quote`. The line
 numbers are where the comment sits in the file as it is on disk now, not where it was written. They
 are `null` when `detached` is true. See [Render and review](#render-and-review).
@@ -211,13 +220,7 @@ python comments_cli.py post --path notes/design.md --file-id <id> \
 It talks to the HTTP API rather than the database, defaults to `http://127.0.0.1:28080`, and signs
 posts as `overlord` unless `--author` says otherwise.
 
-Two things to know before scripting against this. **A read can write.** Both `GET /api/comments` and
-`GET /view` persist what re-anchoring works out: the blame migration rewrites a comment's stored
-lines and `anchor_commit`, and a missing `block_id` is backfilled. The backfill is skipped only for a
-file git tracks and reports as differing from HEAD. Anything else backfills, including a clean tree,
-an untracked file, and a root with no git behind it. That is deliberate, so blame runs once per edit
-rather than once per view, but it means a read is not side-effect free.
-And there is no authentication: every route is open to anything that can reach the port.
+There is no authentication: every route is open to anything that can reach the port.
 
 ## Presentation support
 
@@ -427,8 +430,8 @@ CDNs.
 - **Storage:** SQLite (`comments.db`) for block-anchored comments
 - **Comment identity:** file path, with `file_id` (git blob id, else path+content SHA-256) kept for
   legacy rows
-- **Comment anchoring:** `block_id`, then `anchor_commit` reverse blame, then stored line numbers,
-  as described under [Render and review](#render-and-review)
+- **Comment anchoring:** `block_id`, then the quote, then the most similar text, as described
+  under [Render and review](#render-and-review)
 - **Rendering:** markdown source parsed by markdown-it-py into blocks, rendered to HTML with
   per-block anchors and a TOC
 - **Client renderer:** the browser re-renders blocks through a Pyodide-hosted copy of the same

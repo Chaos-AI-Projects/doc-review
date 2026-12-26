@@ -261,6 +261,16 @@ class TestCliListDetachedTag:
         )
         assert out.splitlines()[1] == "  a note"
 
+    def test_an_edited_comment_is_tagged_and_prints_the_old_text(
+        self, monkeypatch, capsys
+    ):
+        out = self._render(
+            monkeypatch, capsys,
+            [self._comment(edited=True, resolved=1, anchor_text="old\nwording")],
+        )
+        assert " [EDITED] [RESOLVED]  " in out
+        assert "  | old\n  | wording\n" in out
+
     def test_a_detached_reply_is_tagged_too(self, monkeypatch, capsys):
         """A reply is placed by the same loop, so it detaches the same way.
 
