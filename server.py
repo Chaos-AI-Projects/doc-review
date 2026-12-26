@@ -475,8 +475,11 @@ def _nearest_block_start(blocks: list[dict], line: int) -> int:
 
 def _block_anchor_for_new_comment(
     target: Path, line_start: int
-) -> tuple[str | None, int | None, str | None]:
-    """Block id, in-block offset and context for a comment on *line_start*.
+) -> dict:
+    """The block-anchor columns for a comment on *line_start*.
+
+    ``block_id``, ``block_offset``, ``block_context`` and ``anchor_text``, as
+    ``create_comment()`` takes them; empty when the line is in no block.
 
     Derived server-side from the file as it is on disk, so every client — the
     web form, the JSON API, the CLI — anchors the same way without having to
@@ -498,16 +501,25 @@ def _block_anchor_for_new_comment(
     and the context — the text that came before it — still names it afterwards.
     Recorded at creation for the same reason as the offset: it describes the
     document the author was looking at, which is the only moment it is known.
+
+    So is the anchor text (DR-25), the block's whole source: the id is a hash of
+    it, so once the block is edited nothing else says what the comment was about.
     """
     try:
         source = target.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return None, None, None
+        return {}
     block = _block_at_line(_anchor_blocks(source, target), line_start)
     if block is None:
-        return None, None, None
-    offset = normalized_offset(block["raw"], line_start - block["start_line"])
-    return block["block_id"], offset, block["block_context"]
+        return {}
+    return {
+        "block_id": block["block_id"],
+        "block_offset": normalized_offset(
+            block["raw"], line_start - block["start_line"]
+        ),
+        "block_context": block["block_context"],
+        "anchor_text": block["raw"],
+    }
 
 
 # A selection is a phrase or a few sentences.  Anything longer is a client bug
@@ -1026,10 +1038,12 @@ def _resolve_comment_blocks(
                         block["block_id"],
                         offset,
                         block_context=block["block_context"],
+                        anchor_text=block["raw"],
                     )
                     c["block_id"] = block["block_id"]
                     c["block_offset"] = offset
                     c["block_context"] = block["block_context"]
+                    c["anchor_text"] = block["raw"]
         # Nothing on this path moves a stale line, so it can still name a line
         # the file has since lost — `L7` of a 3-line file, which the reader
         # cannot scroll to (#468).  Clamped last, so the group and the backfill
@@ -1263,9 +1277,7 @@ async def add_comment(
     """Create a comment (or reply) and redirect back to the file view."""
     target = _resolve_typed_file(path, REVIEW_EXTS)  # validate path is inside source root
     selected = _quote_for_new_comment(selected)
-    block_id, block_offset, block_context = _block_anchor_for_new_comment(
-        target, line_start
-    )
+    anchor = _block_anchor_for_new_comment(target, line_start)
     conn = _conn()
     try:
         create_comment(
@@ -1276,14 +1288,16 @@ async def add_comment(
             author=_author_from_request(request, author),
             body=body,
             parent_id=_parent_for_new_comment(
-                conn, explicit=parent_id, block_id=block_id, path=path, target=target
+                conn,
+                explicit=parent_id,
+                block_id=anchor.get("block_id"),
+                path=path,
+                target=target,
             ),
             file_path=path,
             anchor_commit=_git_head_if_clean(target),
-            block_id=block_id,
-            block_offset=block_offset,
-            block_context=block_context,
             quote=selected,
+            **anchor,
         )
     finally:
         conn.close()
@@ -1364,9 +1378,7 @@ async def api_post_comment(payload: _CommentCreate, request: Request):
     """Create a comment from a JSON body, return the created comment as JSON."""
     target = _resolve_typed_file(payload.path, REVIEW_EXTS)
     selected = _quote_for_new_comment(payload.quote)
-    block_id, block_offset, block_context = _block_anchor_for_new_comment(
-        target, payload.line_start
-    )
+    anchor = _block_anchor_for_new_comment(target, payload.line_start)
     conn = _conn()
     try:
         comment = create_comment(
@@ -1379,16 +1391,14 @@ async def api_post_comment(payload: _CommentCreate, request: Request):
             parent_id=_parent_for_new_comment(
                 conn,
                 explicit=payload.parent_id,
-                block_id=block_id,
+                block_id=anchor.get("block_id"),
                 path=payload.path,
                 target=target,
             ),
             file_path=payload.path,
             anchor_commit=_git_head_if_clean(target),
-            block_id=block_id,
-            block_offset=block_offset,
-            block_context=block_context,
             quote=selected,
+            **anchor,
         )
     finally:
         conn.close()

@@ -39,6 +39,11 @@ comments:
                                      -- (DR-7), highlighted on render.  NULL when the
                                      -- comment is on the whole block, which is every
                                      -- row written before DR-7.
+    anchor_text TEXT                 -- the source of the commented block as it was when
+                                     -- the comment was written (DR-25), so what it was
+                                     -- about can still be shown after an edit.  NULL
+                                     -- when the line was in no block, and on older rows
+                                     -- backfill_anchor_text.py has not filled.
 """
 
 import sqlite3
@@ -63,6 +68,7 @@ CREATE TABLE IF NOT EXISTS comments (
     block_offset INTEGER,
     block_context TEXT,
     quote       TEXT,
+    anchor_text TEXT,
     FOREIGN KEY (parent_id) REFERENCES comments(id)
 );
 CREATE INDEX IF NOT EXISTS idx_comments_file_lines
@@ -112,6 +118,8 @@ def init_db(conn: sqlite3.Connection) -> None:
             conn.execute("ALTER TABLE comments ADD COLUMN block_context TEXT")
         if "quote" not in cols:
             conn.execute("ALTER TABLE comments ADD COLUMN quote TEXT")
+        if "anchor_text" not in cols:
+            conn.execute("ALTER TABLE comments ADD COLUMN anchor_text TEXT")
         # Ensure all indexes exist
         conn.executescript(
             "CREATE INDEX IF NOT EXISTS idx_comments_file_lines"
@@ -139,16 +147,18 @@ def create_comment(
     block_offset: int | None = None,
     block_context: str | None = None,
     quote: str | None = None,
+    anchor_text: str | None = None,
 ) -> dict:
     now = _now_iso()
     cur = conn.execute(
         """INSERT INTO comments (file_id, line_start, line_end, author, body,
                                  parent_id, resolved, created_at, updated_at,
                                  file_path, anchor_commit, block_id, block_offset,
-                                 block_context, quote)
-           VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                 block_context, quote, anchor_text)
+           VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (file_id, line_start, line_end, author, body, parent_id, now, now,
-         file_path, anchor_commit, block_id, block_offset, block_context, quote),
+         file_path, anchor_commit, block_id, block_offset, block_context, quote,
+         anchor_text),
     )
     conn.commit()
     return dict(conn.execute("SELECT * FROM comments WHERE id=?", (cur.lastrowid,)).fetchone())
@@ -216,6 +226,7 @@ def set_comment_block_id(
     block_id: str,
     block_offset: int | None,
     block_context: str | None = None,
+    anchor_text: str | None = None,
 ) -> None:
     """Backfill the block anchor of a pre-#465 row.
 
@@ -235,11 +246,28 @@ def set_comment_block_id(
     keeps naming it afterwards.  It defaults to ``None`` so a caller that has not
     got one leaves the column NULL rather than storing a context of ``''``, which
     is a real value meaning "first block in the document".
+
+    ``anchor_text`` (DR-25) is the source of that same block.
     """
     conn.execute(
-        "UPDATE comments SET block_id = ?, block_offset = ?, block_context = ? "
-        "WHERE id = ?",
-        (block_id, block_offset, block_context, comment_id),
+        "UPDATE comments SET block_id = ?, block_offset = ?, block_context = ?, "
+        "anchor_text = ? WHERE id = ?",
+        (block_id, block_offset, block_context, anchor_text, comment_id),
+    )
+    conn.commit()
+
+
+def set_comment_anchor_text(
+    conn: sqlite3.Connection, comment_id: int, anchor_text: str
+) -> None:
+    """Fill in the anchor text of a row written before DR-25.
+
+    Bookkeeping, not an edit, so ``updated_at`` stays.  A text that is already
+    stored was recorded when the comment was written, so it is never replaced.
+    """
+    conn.execute(
+        "UPDATE comments SET anchor_text = ? WHERE id = ? AND anchor_text IS NULL",
+        (anchor_text, comment_id),
     )
     conn.commit()
 

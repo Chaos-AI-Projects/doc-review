@@ -124,6 +124,18 @@ all of this through the same code, so both place a comment on the same line.
 Either way the comment is still shown, grouped under the nearest block at or above its line. A
 comment above the *first* block has no block above it, and groups under that first block instead.
 
+A comment also keeps `anchor_text`, the source of its block as it was when the comment was written.
+Placement does not use it yet. Comments written before the column existed have none until it is filled
+in from the current file or from the file's git history:
+
+```bash
+python backfill_anchor_text.py path/to/docs --db comments.db --dry-run   # report only
+python backfill_anchor_text.py path/to/docs --db comments.db
+```
+
+It copies the database to `comments.db.bak-anchor-text-<time>` before writing, and exits 1 when some
+comment's text was found nowhere.
+
 A comment is looked up by its **path**, which is what carries it across an edit. Renaming a file
 orphans its comments; there is no rename handling. `file_id` is a separate value, recorded on each
 comment and used to find legacy rows that predate the path column. It is a git blob object id when
@@ -169,8 +181,8 @@ curl 'http://127.0.0.1:28080/api/comments?path=notes/design.md'
 
 Each entry carries `id`, `file_id`, `file_path`, `line_start`, `line_end`, `author`, `body`,
 `parent_id`, `resolved`, `created_at`, `updated_at`, `detached`, and the anchoring fields
-`block_id`, `block_offset`, `block_context`, `anchor_commit` and `quote`. The line numbers are where the
-comment sits in the file as it is on disk now, not where it was written. See
+`block_id`, `block_offset`, `block_context`, `anchor_commit`, `anchor_text` and `quote`. The line
+numbers are where the comment sits in the file as it is on disk now, not where it was written. See
 [Render and review](#render-and-review) for what `detached` does and does not mean.
 
 Posting a comment:
@@ -449,6 +461,7 @@ doc-review/
 ├── comments_cli.py    # Thin CLI over the JSON comment API
 ├── list_comments.py   # Offline comment listing, straight from the DB, with
 │                      # git-blame line relocation
+├── backfill_anchor_text.py # Fill anchor_text on comments that predate it
 ├── parity_fixture.py  # Canonical fixture for server/client render parity
 ├── pyproject.toml     # Package + dev-dependency declaration
 ├── METADATA.toml      # Monorepo project metadata (copybara-sync action)
@@ -472,6 +485,7 @@ doc-review/
 ├── test_view_specs.py # Render-spec builder tests
 ├── test_comments_cli.py # CLI tests
 ├── test_list_comments.py # Offline listing tests
+├── test_backfill_anchor_text.py # Backfill tests
 ├── test_parity.py     # Server/client render parity
 ├── test_server.py     # Route-level tests
 ├── test_spa_nav.js    # Soft-navigation tests (node)

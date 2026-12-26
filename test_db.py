@@ -15,6 +15,7 @@ from db import (
     init_db,
     list_comments,
     resolve_comment,
+    set_comment_anchor_text,
     set_comment_block_id,
     unresolve_comment,
 )
@@ -498,3 +499,44 @@ class TestQuoteAnchor:
 
             row = conn.execute("SELECT body, quote FROM comments WHERE id=1").fetchone()
             assert (row[0], row[1]) == ("keep me", None)
+
+
+class TestAnchorText:
+    """DR-25: a comment keeps the source text of the block it was written on."""
+
+    def test_anchor_text_is_stored_with_the_comment(self, conn):
+        c = _make_comment(conn, anchor_text="The original\nparagraph.")
+        assert get_comment(conn, c["id"])["anchor_text"] == "The original\nparagraph."
+
+    def test_anchor_text_defaults_to_null(self, conn):
+        c = _make_comment(conn)
+        assert get_comment(conn, c["id"])["anchor_text"] is None
+
+    def test_block_id_backfill_stores_the_text_it_was_derived_from(self, conn):
+        c = _make_comment(conn)
+        set_comment_block_id(
+            conn, c["id"], "0011223344556677-1", 0, anchor_text="The paragraph."
+        )
+        assert get_comment(conn, c["id"])["anchor_text"] == "The paragraph."
+
+    def test_migration_adds_anchor_text_and_keeps_old_rows(self, conn):
+        c = _make_comment(conn, body="keep me", block_id="abcdef0123456789-1")
+        conn.execute("ALTER TABLE comments DROP COLUMN anchor_text")
+        conn.commit()
+
+        init_db(conn)
+        init_db(conn)  # idempotent
+
+        after = get_comment(conn, c["id"])
+        assert after == {**c, "anchor_text": None}
+
+    def test_set_anchor_text_is_bookkeeping_not_an_edit(self, conn):
+        c = _make_comment(conn, block_id="abcdef0123456789-1")
+        set_comment_anchor_text(conn, c["id"], "The paragraph.")
+        after = get_comment(conn, c["id"])
+        assert after == {**c, "anchor_text": "The paragraph."}
+
+    def test_set_anchor_text_never_replaces_a_stored_one(self, conn):
+        c = _make_comment(conn, anchor_text="What the reviewer saw.")
+        set_comment_anchor_text(conn, c["id"], "Something else.")
+        assert get_comment(conn, c["id"])["anchor_text"] == "What the reviewer saw."

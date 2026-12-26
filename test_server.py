@@ -9800,3 +9800,70 @@ class TestTableFiles:
         # Untracked, so blame itself answers 404, but not the type refusal's.
         resp = table_client.get("/api/blame?path=people.csv")
         assert resp.json()["detail"] != "File not found"
+
+
+class TestAnchorTextOnCreate:
+    """DR-25: creating a comment records the source of the block it is on."""
+
+    DOC = "# Title\n\nFirst line of the paragraph,\nand its **second** line.\n\nLast.\n"
+    PARAGRAPH = "First line of the paragraph,\nand its **second** line."
+
+    def _write(self, source_dir):
+        (Path(source_dir) / "test.md").write_text(self.DOC)
+
+    def test_json_api_stores_the_whole_block(self, client, source_dir):
+        self._write(source_dir)
+        resp = client.post("/api/comments", json={
+            "file_id": "f", "path": "test.md", "line_start": 4, "line_end": 4,
+            "body": "why?",
+        })
+        assert resp.status_code == 201
+        assert resp.json()["anchor_text"] == self.PARAGRAPH
+
+    def test_web_form_stores_the_whole_block(self, client, source_dir):
+        self._write(source_dir)
+        resp = client.post("/comment", data={
+            "file_id": "f", "path": "test.md", "line_start": "3", "line_end": "4",
+            "body": "why?",
+        }, follow_redirects=False)
+        assert resp.status_code == 303
+        [comment] = client.get("/api/comments?path=test.md").json()
+        assert comment["anchor_text"] == self.PARAGRAPH
+
+    def test_anchor_text_outlives_the_block(self, client, source_dir):
+        self._write(source_dir)
+        client.post("/api/comments", json={
+            "file_id": "f", "path": "test.md", "line_start": 3, "line_end": 3,
+            "body": "why?",
+        })
+        (Path(source_dir) / "test.md").write_text("# Title\n\nAll new.\n")
+        [comment] = client.get("/api/comments?path=test.md").json()
+        assert comment["detached"] is True
+        assert comment["anchor_text"] == self.PARAGRAPH
+
+    def test_a_line_in_no_block_has_no_anchor_text(self, client, source_dir):
+        self._write(source_dir)
+        resp = client.post("/api/comments", json={
+            "file_id": "f", "path": "test.md", "line_start": 2, "line_end": 2,
+            "body": "on the blank line",
+        })
+        assert resp.json()["anchor_text"] is None
+
+    def test_a_row_given_its_block_id_on_read_gets_the_text_too(
+        self, client, source_dir
+    ):
+        """The read path derives an id for a row that has none (#465)."""
+        from db import create_comment, get_comment, get_connection
+
+        self._write(source_dir)
+        conn = get_connection(Path(source_dir) / "test_comments.db")
+        row = create_comment(
+            conn, file_id="f", file_path="test.md", line_start=3, line_end=3,
+            author="a", body="old row",
+        )
+        [comment] = client.get("/api/comments?path=test.md").json()
+        stored = get_comment(conn, row["id"])
+        conn.close()
+        assert stored["block_id"]
+        assert stored["anchor_text"] == self.PARAGRAPH
+        assert comment["anchor_text"] == self.PARAGRAPH
