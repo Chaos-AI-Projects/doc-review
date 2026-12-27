@@ -68,6 +68,16 @@ class TestSourceRowSpecs:
             },
         ]
 
+    def test_resolved_comments_neither_tint_a_row_nor_count(self):
+        """DR-29: hidden is the default, so the first paint has no trace."""
+        specs = source_row_specs(BLOCKS, {
+            1: [{"id": 1, "resolved": 1}],
+            3: [{"id": 2, "resolved": 1}, {"id": 3, "resolved": 0}],
+        })
+        assert [(s["rowClass"], s["commentCount"]) for s in specs] == [
+            ("source-line", 0), ("source-line has-comments", 1),
+        ]
+
     def test_no_comment_data_marks_no_rows(self):
         specs = source_row_specs(BLOCKS, None)
         assert [s["rowClass"] for s in specs] == ["source-line", "source-line"]

@@ -103,7 +103,7 @@ html = card.detachedSectionHtml([
     detached({ id: 2, parent_id: 1, depth: 1, anchor_text: "## Old <heading>" }),
     detached({ id: 3, anchor_text: "other text" }),
 ], "a.md");
-has("open while a thread is open", html, '<details class="detached-section" open>');
+has("the section starts open", html, '<details class="detached-section" open>');
 has("the count is of comments", html, "3 detached comments");
 assert("each thread shows its text once", count(html, "## Old &lt;heading&gt;"), 1);
 assert("one text per thread", count(html, 'class="anchor-text"'), 2);
@@ -113,7 +113,6 @@ if (!(html.indexOf("## Old") < html.indexOf('data-comment-id="1"') &&
       html.indexOf("other text") < html.indexOf('data-comment-id="3"'))) {
     failures.push("threads out of order: " + html);
 }
-lacks("nothing resolved, no fold", html, "detached-resolved");
 
 // A reply written on another version of the block shows that version.
 html = card.detachedSectionHtml([
@@ -127,21 +126,16 @@ has("no recorded text says so",
     card.detachedSectionHtml([detached({ anchor_text: null })], "a.md"),
     "The original text was not recorded.");
 
-// Resolved threads fold away behind the open ones.
+// Which comments show is the switch's business (DR-29), so a resolved one that
+// gets here is drawn in its place, in an open section.
 html = card.detachedSectionHtml([
     detached({ id: 1, resolved: 1, anchor_text: "settled" }),
     detached({ id: 2, anchor_text: "pending" }),
-    detached({ id: 3, resolved: 1, anchor_text: "half settled" }),
-    detached({ id: 4, parent_id: 3, depth: 1, anchor_text: "half settled" }),
 ], "a.md");
-var fold = html.indexOf('<details class="detached-resolved">');
-has("the fold counts comments", html, "<summary>1 resolved</summary>");
-assert("open threads come before the fold",
-    html.indexOf("pending") < fold && html.indexOf("half settled") < fold, true);
-assert("a settled thread is inside it", html.indexOf("settled</pre>", fold) > fold, true);
-
+assert("in the order given", html.indexOf("settled") < html.indexOf("pending"), true);
 html = card.detachedSectionHtml([detached({ resolved: 1 })], "a.md");
-has("all resolved, closed", html, '<details class="detached-section">');
+has("shown resolved comments are not folded", html, '<details class="detached-section" open>');
+assert("one disclosure", count(html, "<details"), 1);
 
 // ── In a page: no `module`, and app.js reads the module off `window` ──
 

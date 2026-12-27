@@ -66,7 +66,11 @@ def line_label(block):
 
 
 def _comment_count(comments_by_block, start_line):
-    """Comments anchored to *start_line*.
+    """Open comments anchored to *start_line*.
+
+    A resolved comment is hidden until the reader asks for it (DR-29), so it
+    does not tint its block or count in the marker.  ``app.js`` redraws both
+    when the reader shows resolved comments.
 
     The server passes a dict keyed by int; the same dict arrives from JSON on
     the client keyed by str.  Both must resolve or a soft swap would silently
@@ -77,7 +81,7 @@ def _comment_count(comments_by_block, start_line):
     entries = comments_by_block.get(start_line)
     if entries is None:
         entries = comments_by_block.get(str(start_line))
-    return len(entries or [])
+    return sum(1 for c in entries or [] if not c.get("resolved"))
 
 
 def source_row_specs(blocks, comments_by_block=None):

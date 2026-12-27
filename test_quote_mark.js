@@ -117,7 +117,8 @@ assertDeep("selection over the server cap falls back",
 
 /* ── quotesByBlock: which quotes a row highlights ── */
 
-assertDeep("unresolved quoted comments only",
+// A resolved one is here only while the reader is showing them (DR-29).
+assertDeep("quoted comments on the block",
     qm.quotesForBlock([
         { quote: "alpha", resolved: 0 },
         { quote: null, resolved: 0 },
@@ -125,7 +126,7 @@ assertDeep("unresolved quoted comments only",
         { quote: "gamma", resolved: 0, detached: true },
         { quote: "delta" },
     ]),
-    ["alpha", "delta"]);
+    ["alpha", "beta", "delta"]);
 
 assertDeep("no comments",
     qm.quotesForBlock(undefined),

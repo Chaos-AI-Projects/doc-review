@@ -101,6 +101,12 @@ Comments thread. Posting against a block that already carries a comment appends 
 thread instead of starting a second one. Each comment can be resolved and unresolved, and
 `POST /comment/{id}/resolve` and `.../unresolve` are the routes behind those controls.
 
+A resolved comment is hidden from the page: its card and its quote highlight go, and it no longer
+counts in its block's marker. A block with no open comment loses the marker and the tint. The **Show resolved (N)** button in the header brings all N of them back,
+and the browser remembers the choice. A page with nothing resolved has no such button. Resolving a
+comment hides that comment only: an open reply to it stays. The API,
+`comments_cli.py` and `list_comments.py` still list resolved comments.
+
 The interesting part is where a comment goes when the document changes. Every block carries a
 `block_id` derived from its own normalized source plus an occurrence index, and that id is stored
 with the comment. On every read, the comment is looked for in the file as it is on disk now. The
@@ -478,6 +484,7 @@ doc-review/
 │   │                  # kept pure so they can be tested without a browser
 │   ├── contents_pane.js # Hides the Contents pane and remembers it
 │   ├── comment_card.js # Markup of a comment and of the detached section
+│   ├── resolved_switch.js # Hides resolved comments and remembers it
 │   ├── mermaid_init.js # Mermaid container walk, shared by review and deck
 │   └── quote_mark.js  # Selection-anchored comments: match and highlight a quote
 ├── test_db.py         # Data layer tests
@@ -495,6 +502,8 @@ doc-review/
 ├── test_mermaid_init.js # Mermaid rendering tests (node)
 ├── test_quote_mark.js # Selection-anchor tests (node)
 ├── test_comment_card.js # Comment and detached-section markup tests (node)
+├── test_resolved_switch.js # Which comments show, and the switch (node)
+├── test_resolved_browser.py # The same in a real page (needs Chromium)
 ├── test_contents_pane.js # Contents pane hide and show tests (node)
 └── README.md          # This file
 ```

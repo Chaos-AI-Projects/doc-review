@@ -8900,7 +8900,7 @@ class TestDetachedSection:
         app_js = detached.get("/static/app.js").text
         assert "var cards = window.docReviewCard;" in app_js
         assert "function commentCardHtml" not in app_js
-        assert app_js.count("cards.commentCardHtml(comments[i], getPath())") == 2
+        assert app_js.count("cards.commentCardHtml(") == 1
 
     def test_app_js_reply_form_names_the_parent_and_no_line(self, detached):
         """No JS test drives app.js, so what the form sends is pinned here."""
@@ -8928,6 +8928,19 @@ class TestDetachedSection:
         detached.post(f"/comment/{comment['id']}/resolve", data={"path": "doc.md"})
         [comment] = detached.get("/api/source?path=doc.md").json()["detached_comments"]
         assert comment["resolved"] == 1
+
+    def test_resolved_switch_behavior(self):
+        result = subprocess.run(
+            ["node", str(Path(__file__).parent / "test_resolved_switch.js")],
+            capture_output=True, text=True, timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+
+    def test_view_loads_resolved_switch_before_app_js(self, detached):
+        """app.js installs it as its first act (DR-29)."""
+        html = detached.get("/view?path=doc.md").text
+        assert html.index("/static/resolved_switch.js") < html.index("/static/app.js")
+        assert re.search(r'<button id="resolved-toggle"[^>]* hidden>', html)
 
     def test_comment_card_behavior(self):
         result = subprocess.run(

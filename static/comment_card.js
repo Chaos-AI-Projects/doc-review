@@ -91,35 +91,19 @@
         return html + "</div>";
     }
 
-    function countOf(threads) {
-        return threads.reduce(function (n, thread) { return n + thread.length; }, 0);
-    }
-
-    /* The section above the document, or "" when no comment is detached.
-     * Threads with nothing left open fold away, so an old review does not push
-     * the document down the page. */
+    /* The section above the document, or "" when no comment is detached.  It
+     * gets the comments on screen, so a resolved one is here only while the
+     * reader is showing them (DR-29). */
     function detachedSectionHtml(comments, path) {
         if (!comments || !comments.length) return "";
-        var threads = threadsOf(comments);
-        var isOpen = function (thread) {
-            return thread.some(function (c) { return !c.resolved; });
-        };
-        var open = threads.filter(isOpen);
-        var settled = threads.filter(function (thread) { return !isOpen(thread); });
-        var render = function (thread) { return threadHtml(thread, path); };
-
-        var html = '<details class="detached-section"' + (open.length ? " open" : "") +
-            "><summary>" + comments.length + " detached comment" +
+        return '<details class="detached-section" open><summary>' +
+            comments.length + " detached comment" +
             (comments.length === 1 ? "" : "s") + "</summary>" +
             '<p class="sidebar-hint">These comments match no part of the document ' +
             "as it is now. The text each was written about is shown above it.</p>" +
-            open.map(render).join("");
-        if (settled.length) {
-            html += '<details class="detached-resolved"><summary>' +
-                countOf(settled) + " resolved</summary>" +
-                settled.map(render).join("") + "</details>";
-        }
-        return html + "</details>";
+            threadsOf(comments).map(function (thread) {
+                return threadHtml(thread, path);
+            }).join("") + "</details>";
     }
 
     var api = {

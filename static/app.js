@@ -13,6 +13,12 @@
     var presenting = false;  // presentation mode is read-only (#452)
     var quoteLogic = window.docReviewQuote;  // selection anchors (DR-7)
     var cards = window.docReviewCard;  // comment markup (DR-26)
+    var resolved = window.docReviewResolved.install(window, function () {
+        drawRowComments();
+        markAllQuotes();
+        redrawDetached();
+        redrawOpenCards();
+    });
 
     /* The Files button and its panel live in static/files_panel.js (DR-14),
      * and hiding the Contents pane in static/contents_pane.js (DR-23). */
@@ -165,7 +171,54 @@
         return tmp.innerHTML;
     }
 
-    /* Highlight every open comment's quoted span.  Called after each render
+    /* The comments on screen for the block that starts at `line` (DR-29). */
+    function visibleAt(line) {
+        return resolved.visible(commentsData[String(line)]);
+    }
+
+    /* The cards of one block, in the sidebar or the phone panel.  They have a
+     * box of their own, so the switch can redraw them and leave the form, with
+     * whatever is typed in it, alone. */
+    function blockCardsHtml(line) {
+        return visibleAt(line).map(function (c) {
+            return cards.commentCardHtml(c, getPath());
+        }).join("");
+    }
+
+    function blockCardsBox(line) {
+        return '<div class="block-cards" data-line="' + line + '">' +
+            blockCardsHtml(line) + "</div>";
+    }
+
+    function redrawOpenCards() {
+        document.querySelectorAll(".block-cards").forEach(function (el) {
+            el.innerHTML = blockCardsHtml(el.getAttribute("data-line"));
+        });
+    }
+
+    /* Tint each commented block and put its count in the margin.  view.html
+     * draws the same for the default, resolved comments hidden, so the page
+     * does not flash before this runs. */
+    function drawRowComments() {
+        document.querySelectorAll("#source tr.source-line").forEach(function (row) {
+            var line = row.getAttribute("data-line-start");
+            var count = visibleAt(line).length;
+            var marker = row.querySelector(".line-marker");
+            row.classList.toggle("has-comments", !!count);
+            marker.textContent = "";
+            if (!count) return;
+            var btn = document.createElement("button");
+            btn.className = "marker-btn";
+            btn.setAttribute("data-line-start", line);
+            btn.setAttribute("data-line-end", row.getAttribute("data-line-end"));
+            btn.title = count + " comment(s)";
+            btn.textContent = String(count);
+            marker.appendChild(btn);
+        });
+    }
+    drawRowComments();
+
+    /* Highlight every visible comment's quoted span.  Called after each render
      * that replaces block HTML: the server's, the Pyodide re-render that
      * overwrites it, and a soft swap (the double-render trap). */
     function markAllQuotes() {
@@ -176,7 +229,7 @@
             if (!cell) continue;
             var key = rows[i].getAttribute("data-line-start");
             quoteLogic.markQuotes(
-                cell, quoteLogic.quotesForBlock(commentsData[key]), document
+                cell, quoteLogic.quotesForBlock(visibleAt(key)), document
             );
         }
     }
@@ -186,14 +239,10 @@
     /* ── Show comments for a block in the sidebar ── */
 
     function showBlockComments(startLine, endLine, quote) {
-        var comments = commentsData[String(startLine)] || [];
         var label = startLine === endLine
             ? "Line " + startLine
             : "Lines " + startLine + "-" + endLine;
-        var html = "<h3>" + label + "</h3>";
-        for (var i = 0; i < comments.length; i++) {
-            html += cards.commentCardHtml(comments[i], getPath());
-        }
+        var html = "<h3>" + label + "</h3>" + blockCardsBox(startLine);
         html += commentFormHtml(startLine, endLine, quote);
 
         sidebar.innerHTML = html;
@@ -223,12 +272,8 @@
         var row = document.getElementById("L" + startLine);
         if (!row) return;
 
-        var comments = commentsData[String(startLine)] || [];
-        var html = "";
-        for (var i = 0; i < comments.length; i++) {
-            html += cards.commentCardHtml(comments[i], getPath());
-        }
-        html += commentFormHtml(startLine, endLine, quote);
+        var html = blockCardsBox(startLine) +
+            commentFormHtml(startLine, endLine, quote);
 
         var panel = document.createElement("tr");
         panel.className = "inline-comments";
@@ -251,9 +296,29 @@
      * than getPath(): a swap draws before it pushes the new URL. */
 
     var detachedEl = document.getElementById("detached-comments");
+    var detachedData = [];
 
     function drawDetached(comments) {
-        detachedEl.innerHTML = cards.detachedSectionHtml(comments, currentPath);
+        detachedData = comments;
+        resolved.setDocument(commentsData, detachedData);
+        detachedEl.innerHTML = cards.detachedSectionHtml(
+            resolved.visible(comments), currentPath
+        );
+    }
+
+    /* Draw the section for the switch's new state, keeping an open reply form
+     * and the text in it.  If the comment it answers was just hidden, the form
+     * goes to the end of the section. */
+    function redrawDetached() {
+        var form = detachedEl.querySelector(".comment-form");
+        drawDetached(detachedData);
+        if (!form) return;
+        var parentId = form.querySelector('[name="parent_id"]').value;
+        var button = detachedEl.querySelector(
+            '.reply-btn[data-comment-id="' + parentId + '"]'
+        );
+        if (button) button.closest(".comment-card").after(form);
+        else detachedEl.appendChild(form);
     }
     drawDetached(JSON.parse(document.getElementById("detached-data").textContent));
 
@@ -374,15 +439,7 @@
             tr.appendChild(content);
 
             var marker = document.createElement("td");
-            marker.className = "line-marker";
-            if (spec.commentCount) {
-                var btn = document.createElement("button");
-                btn.className = "marker-btn";
-                setLineAttrs(btn, spec);
-                btn.title = spec.commentCount + " comment(s)";
-                btn.textContent = String(spec.commentCount);
-                marker.appendChild(btn);
-            }
+            marker.className = "line-marker";  // filled by drawRowComments
             tr.appendChild(marker);
 
             frag.appendChild(tr);
@@ -485,6 +542,7 @@
         updateHeader(renderer, data);
         sourceBody.innerHTML = "";
         sourceBody.appendChild(buildSourceRows(renderer, blocks));
+        drawRowComments();
         markAllQuotes();
         drawDetached(data.detached_comments);
         renderToc(renderer, data.toc);
