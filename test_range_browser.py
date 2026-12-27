@@ -16,8 +16,8 @@ pytestmark = pytest.mark.skipif(
 DOC = "# Title\n\nthe cat, *the* dog, the end\n"
 OTHER = "# Other\n\nsee the page and the end\n"
 
-# Select characters [from, to) of the text at `line`, and click there.
-SELECT = """((line, from, to) => {
+# Select characters [from, to) of the text at `line`, and press Comment.
+SELECT = """(async (line, from, to) => {
     const cell = document.querySelector(`#L${line} .line-content`);
     const at = (n) => {
         const walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
@@ -27,7 +27,9 @@ SELECT = """((line, from, to) => {
     };
     const sel = window.getSelection();
     sel.setBaseAndExtent(...at(%s), ...at(%s));
-    cell.click();
+    // selectionchange is an event of its own, after this script.
+    await new Promise((r) => setTimeout(r, 50));
+    document.querySelector(".comment-here").click();
     const value = (name) =>
         document.querySelector(`#sidebar form [name="${name}"]`).value;
     return [value("quote"), value("quote_occurrence"), value("version")];
@@ -78,11 +80,6 @@ def test_a_selection_sends_its_copy_and_the_version_on_screen(site, docs, page):
         cell.innerHTML = cell.innerHTML.replace("cat", "<mark>cat</mark>");
     })()""")
     assert _select(page, 3, 18, 21) == ["the", "2", version]
-    page.evaluate("window.getSelection().removeAllRanges()")
-    page.click("#L3 .line-num")
-    assert page.evaluate(
-        "document.querySelector('#sidebar [name=quote_occurrence]').value") == ""
-
     # The file changes under the open page.  The comment is on what he read.
     _select(page, 3, 18, 21)
     (docs / "doc.md").write_text("A new start.\n\n" + DOC)

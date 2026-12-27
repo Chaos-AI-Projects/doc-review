@@ -75,49 +75,22 @@ assertDeep("regex metacharacters are literal",
     qm.quoteSegments(["cost is $5 (approx.)"], "$5 (approx.)"),
     [{ node: 0, start: 8, end: 20 }]);
 
-/* ── selectionQuote: what a click turns into ── */
+/* ── selectionAnchor: what the form sends for a selection (DR-36) ── */
 
-function cell(owned) {
-    return { contains: function (n) { return owned.indexOf(n) !== -1; } };
+function part(line, quote, text, before) {
+    return { startLine: line, endLine: line + 1, quote: quote,
+             text: text || quote, before: before || 0 };
 }
 
-function selection(anchor, focus, text) {
-    return {
-        isCollapsed: anchor === focus && text === "",
-        anchorNode: anchor,
-        focusNode: focus,
-        toString: function () { return text; },
-    };
-}
+assertDeep("a selection in one block says which copy it is",
+    qm.selectionAnchor([part(3, "the", "the cat, the dog", 9)]),
+    { startLine: 3, endLine: 4, quote: "the", occurrence: 1,
+      quoteFirst: "", quoteLast: "" });
 
-var a = {}, b = {}, outside = {};
-
-assertDeep("selection inside the clicked block",
-    qm.selectionQuote(selection(a, b, "  brown fox "), cell([a, b])),
-    "brown fox");
-
-assertDeep("no selection falls back to the block",
-    qm.selectionQuote(selection(a, a, ""), cell([a])),
-    "");
-
-assertDeep("selection reaching into another block falls back",
-    qm.selectionQuote(selection(a, outside, "fox and more"), cell([a])),
-    "");
-
-assertDeep("whitespace-only selection falls back",
-    qm.selectionQuote(selection(a, b, " \n "), cell([a, b])),
-    "");
-
-assertDeep("missing selection API falls back",
-    qm.selectionQuote(null, cell([a])),
-    "");
-
-// Over the server's MAX_QUOTE_CHARS the post would be refused with a 422,
-// losing the comment body the reviewer typed.  Anchor to the block instead.
-var long = new Array(2002).join("x");
-assertDeep("selection over the server cap falls back",
-    qm.selectionQuote(selection(a, b, long), cell([a, b])),
-    "");
+assertDeep("one across blocks reaches from the first to the last",
+    qm.selectionAnchor([part(3, "the end"), part(5, "all of it"), part(9, "the start")]),
+    { startLine: 3, endLine: 10, quote: "the end\n\nall of it\n\nthe start",
+      occurrence: null, quoteFirst: "the end", quoteLast: "the start" });
 
 assertDeep("the copy that is asked for",
     qm.quoteSegments(["ab ", "ab ab"], "ab", 2),
@@ -368,9 +341,16 @@ assertDeep("no words", qm.quoteOccurrence("a --- b", 2, "---"), null);
 assertDeep("no quote", qm.quoteOccurrence("a b", 0, ""), null);
 assertDeep("nothing after the start", qm.quoteOccurrence("a b.", 3, "b"), null);
 assertDeep("words that are not there", qm.quoteOccurrence("a b", 0, "a c"), null);
+assertDeep("a word that ends as the first one, and one that begins as the last",
+    qm.quoteOccurrence("xa bc, a b", 7, "a b"), 1);
+// One pattern for this many words overflows V8's stack, and the click that
+// should open the form throws.
+assertDeep("a selection of many words",
+    qm.quoteOccurrence("end " + many + "end, " + many + "end", 100009, many + "end"), 1);
 assertDeep("a copy that overlaps the one before is not counted",
     qm.quoteOccurrence("a a a", 2, "a a"), null);
-assertDeep("no selection", qm.selectionOccurrence(null, null, "", null), null);
+assertDeep("nor when a later copy is",
+    qm.quoteOccurrence("a a a a", 2, "a a"), null);
 
 if (failures.length) {
     process.stderr.write("FAIL test_quote_mark.js\n  " + failures.join("\n  ") + "\n");

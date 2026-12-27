@@ -53,7 +53,8 @@ has("author and line", html, "<strong>chaos</strong> &middot; L5 &middot; 2026-1
 has("resolve posts the path", html,
     'action="/comment/7/resolve" style="display:inline">' +
     '<input type="hidden" name="path" value="a.md">');
-lacks("a placed card has no reply button", html, "reply-btn");
+has("every card can be answered", html,
+    '<button type="button" class="reply-btn" data-comment-id="7">Reply</button>');
 lacks("a placed card does not repeat its block", html, "the block");
 lacks("a root has no reply badge", html, "reply-badge");
 lacks("a root is not indented", html, "comment-card reply");

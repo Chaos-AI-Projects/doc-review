@@ -71,10 +71,10 @@ def test_it_is_answered_from_its_card(deleted, page, phone):
     page.click("#resolved-toggle")
     page.click("#L3 .marker-btn")
     assert page.cards(pane) == ["lost one", "lost two (indented)", "still here"]
-    # Opening a second form replaces the first, and leaves the block's own.
+    # Opening a second form replaces the first.
     page.click(pane + " .reply-btn")
     page.evaluate(f"document.querySelectorAll('{pane} .reply-btn')[1].click()")
-    assert page.evaluate(f"document.querySelectorAll('{pane} form.comment-form').length") == 2
+    assert page.evaluate(f"document.querySelectorAll('{pane} form.comment-form').length") == 1
     page.evaluate(f"document.querySelector('{pane} .block-cards textarea').value = 'draft'")
     assert page.evaluate(REPLY_FORM % pane) == ["draft", "lost two", "3", "3"]
 

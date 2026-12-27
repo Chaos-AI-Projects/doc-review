@@ -1,24 +1,19 @@
 /* doc-review — selection-anchored comments (DR-7).
  *
- * A comment can carry a `quote`: the text the reviewer selected inside the
- * block before clicking it.  A comment without one is on the whole block.
+ * A comment can carry a `quote`: the text the reviewer selected, in one block or
+ * across several (DR-36).  A comment without one is on the whole block.
  *
  * What is highlighted comes from the server, as the `marks` of each comment
  * (DR-34).  A mark names a text on a block, and which copy of it.  One with
  * `gap` set highlights nothing: it shows where deleted text used to follow.
  *
- * The matching rules (quoteSegments, selectionQuote, quoteOccurrence,
- * marksByLine) are DOM-free so test_quote_mark.js can `require()` the code the browser runs.
- * markQuotes is the thin DOM half; app.js consumes all of it as
- * `window.docReviewQuote`.
+ * The matching rules (quoteSegments, quoteOccurrence, selectionAnchor,
+ * marksByLine) are DOM-free so test_quote_mark.js can `require()` the code the
+ * browser runs.  hasText, selectionParts and markQuotes are the DOM half; app.js
+ * consumes all of it as `window.docReviewQuote`.
  */
 (function (root) {
     "use strict";
-
-    /* Mirrors MAX_QUOTE_CHARS in server.py.  A longer selection would be
-     * refused with a 422 and cost the reviewer the comment they typed, so it
-     * anchors to the block instead. */
-    var MAX_QUOTE_CHARS = 2000;
 
     /* Where copy number `copy` of `quote`, counting from 0, is across a block's
      * text nodes, as one {node, start, end} slice per node it touches.  `texts`
@@ -59,19 +54,6 @@
         return segments;
     }
 
-    /* The quote a click on `cell` should carry, or "" for the whole block.
-     * Only a selection that starts and ends inside the clicked block counts;
-     * one reaching into a neighbour is not about this block. */
-    function selectionQuote(sel, cell) {
-        if (!sel || sel.isCollapsed || !cell) return "";
-        if (!cell.contains(sel.anchorNode) || !cell.contains(sel.focusNode)) {
-            return "";
-        }
-        var text = String(sel).trim();
-        if (text.length > MAX_QUOTE_CHARS) return "";
-        return text;
-    }
-
     /* Which copy of `quote` in `text` was selected, counting from 0, or null.
      * `before` is how much of `text` comes before the selection (DR-31).  The
      * server finds the same copy in the markdown source, so this counts by the
@@ -81,23 +63,37 @@
         if (!words) return null;
         var lead = /[\p{L}\p{N}]/u.exec(text.slice(before));
         if (!lead) return null;
-        var pattern = new RegExp(words.join("[^\\p{L}\\p{N}]+"), "gu");
-        var m;
-        for (var n = 0; (m = pattern.exec(text)); n++) {
-            if (m.index === before + lead.index) return n;
+        // With one space between words, a plain search finds what the pattern
+        // does.  V8 refuses a pattern of some thousand words.
+        function spaced(part) { return part.replace(/[^\p{L}\p{N}]+/gu, " "); }
+        var page = spaced(text);
+        var picked = spaced(text.slice(0, before + lead.index)).length;
+        var wanted = words.join(" ");
+        var at = page.indexOf(wanted);
+        for (var n = 0; at >= 0; n++) {
+            if (at === picked) return n;
+            at = page.indexOf(wanted, at + wanted.length);
         }
         return null;
     }
 
-    /* The occurrence of `quote`, which selectionQuote gave for `cell`. */
-    function selectionOccurrence(sel, cell, quote, doc) {
-        if (!quote) return null;
-        var all = doc.createRange();
-        all.selectNodeContents(cell);
-        var before = all.cloneRange();
-        var picked = sel.getRangeAt(0);
-        before.setEnd(picked.startContainer, picked.startOffset);
-        return quoteOccurrence(all.toString(), before.toString().length, quote);
+    /* What the comment form sends for a selection of `parts`, as selectionParts
+     * gives them: the lines it reaches from and to, the whole quote, which copy
+     * of it in its block, and the words in the first and the last block of a
+     * selection across blocks.  The server places that one by its two ends. */
+    function selectionAnchor(parts) {
+        var first = parts[0];
+        var last = parts[parts.length - 1];
+        var one = first === last;
+        return {
+            startLine: first.startLine,
+            endLine: last.endLine,
+            quote: parts.map(function (p) { return p.quote; }).join("\n\n"),
+            occurrence: one
+                ? quoteOccurrence(first.text, first.before, first.quote) : null,
+            quoteFirst: one ? "" : first.quote,
+            quoteLast: one ? "" : last.quote,
+        };
     }
 
     /* The marks of the comments on screen (DR-29 hides the resolved ones before
@@ -139,6 +135,63 @@
             nodes.push(n);
         }
         return nodes;
+    }
+
+    /* False for a block with nothing to select, such as an image, a diagram or
+     * a separator. */
+    function hasText(cell, doc) {
+        return textNodes(cell, doc).some(function (n) { return !BLANK.test(n.data); });
+    }
+
+    /* What `sel` selects in one block, or null.  `text` is the text of the block
+     * and `before` how much of it is before the selection.  `end` is the place
+     * after the last character selected.  The text comes from the nodes and not
+     * from String(sel), which has the line numbers and the markers of the rows
+     * between, and the style sheet of a diagram. */
+    function selectedIn(range, cell, doc) {
+        var text = "", quote = "", before = null, end = null, box = null;
+        textNodes(cell, doc).forEach(function (node) {
+            if (range.intersectsNode(node)) {
+                var from = node === range.startContainer ? range.startOffset : 0;
+                var to = node === range.endContainer ? range.endOffset : node.length;
+                var picked = node.data.slice(from, to);
+                if (before === null) before = text.length + from;
+                // Nothing is between two cells of a row in a CSV table.
+                if (box && box !== node.parentElement.closest("td, th")) quote += "\t";
+                box = node.parentElement.closest("td, th");
+                quote += picked;
+                if (!BLANK.test(picked)) {
+                    end = { node: node, offset: from + picked.trimEnd().length };
+                }
+            }
+            text += node.data;
+        });
+        return end && {
+            startLine: Number(cell.getAttribute("data-line-start")),
+            endLine: Number(cell.getAttribute("data-line-end")),
+            quote: quote.trim(), text: text, before: before, end: end,
+        };
+    }
+
+    /* What `sel` selects in each of `cells`, the blocks of the document in order.
+     * A block of which only blanks are selected is left out: a triple click ends
+     * at the start of the next block.  So is one of which only punctuation is,
+     * unless there is nothing else, because the server places words. */
+    function selectionParts(sel, cells, doc) {
+        if (!sel || sel.isCollapsed) return [];
+        // Firefox cuts a selection in several ranges at what cannot be selected,
+        // as the buttons in the margin.
+        var last = sel.getRangeAt(sel.rangeCount - 1);
+        var range = sel.getRangeAt(0).cloneRange();
+        range.setEnd(last.endContainer, last.endOffset);
+        var parts = [];
+        for (var i = 0; i < cells.length; i++) {
+            var part = range.intersectsNode(cells[i]) &&
+                selectedIn(range, cells[i], doc);
+            if (part) parts.push(part);
+        }
+        var worded = parts.filter(function (p) { return /[\p{L}\p{N}]/u.test(p.quote); });
+        return worded.length ? worded : parts;
     }
 
     var GAP_TITLE = "Text that a comment is about was deleted after this point";
@@ -200,11 +253,11 @@
     }
 
     var api = {
-        MAX_QUOTE_CHARS: MAX_QUOTE_CHARS,
         quoteSegments: quoteSegments,
-        selectionQuote: selectionQuote,
         quoteOccurrence: quoteOccurrence,
-        selectionOccurrence: selectionOccurrence,
+        selectionAnchor: selectionAnchor,
+        hasText: hasText,
+        selectionParts: selectionParts,
         marksByLine: marksByLine,
         markQuotes: markQuotes,
     };

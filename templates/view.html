@@ -89,7 +89,7 @@
         <!-- Comment sidebar (desktop) / inline panel (mobile) -->
         <aside class="comment-sidebar" id="sidebar">
             <div id="sidebar-content">
-                <p class="sidebar-hint">Click a block to add a comment.</p>
+                <p class="sidebar-hint">Select text to comment on it.</p>
             </div>
         </aside>
     </div>
@@ -102,9 +102,13 @@
         <input type="hidden" name="path" value="{{ header.formPath }}">
         <input type="hidden" name="line_start" value="">
         <input type="hidden" name="line_end" value="">
-        {# DR-7: the text selected inside the block, filled by app.js.  Blank
-           means the comment is on the whole block. #}
+        {# DR-7: the selected text, filled by app.js.  Blank means the comment
+           is on the whole block. #}
         <input type="hidden" name="quote" value="">
+        {# DR-36: the part of it in the first block and in the last, when it runs
+           across blocks. #}
+        <input type="hidden" name="quote_first" value="">
+        <input type="hidden" name="quote_last" value="">
         {# DR-31: which copy of the quote in the block, filled by app.js, and
            the version of the document on screen, which the lines count in. #}
         <input type="hidden" name="quote_occurrence" value="">
@@ -141,6 +145,7 @@
 <script src="/static/deck_dom.js?v={{ static_version('deck_dom.js') }}"></script>
 <script src="/static/mermaid_init.js?v={{ static_version('mermaid_init.js') }}"></script>
 <script src="/static/quote_mark.js?v={{ static_version('quote_mark.js') }}"></script>
+<script src="/static/comment_button.js?v={{ static_version('comment_button.js') }}"></script>
 <script src="/static/comment_card.js?v={{ static_version('comment_card.js') }}"></script>
 <script src="/static/resolved_switch.js?v={{ static_version('resolved_switch.js') }}"></script>
 <script src="/static/files_panel.js?v={{ static_version('files_panel.js') }}"></script>

@@ -46,6 +46,11 @@ SEEN = """(() => {
 CARDS = """Array.from(document.querySelectorAll("%s .comment-card"), (c) =>
     c.querySelector(".comment-body").textContent + (c.matches(".reply") ? " (indented)" : ""))"""
 
+# A handler that throws after its work is done looks right on the page.  The
+# storage of the tab outlives a navigation.
+KEEP_ERRORS = """addEventListener("error", (e) => sessionStorage.setItem("uncaught",
+    (sessionStorage.getItem("uncaught") || "") + e.message + "\\n"))"""
+
 
 @pytest.fixture
 def site(tmp_path):
@@ -71,10 +76,17 @@ class Page(Browser):
             # The page must work before, and without, the CDN renderer.
             self.send("Network.enable")
             self.send("Network.setBlockedURLs", {"urls": ["*cdn.jsdelivr.net*"]})
+            self.send("Page.enable")
+            self.send("Page.addScriptToEvaluateOnNewDocument", {"source": KEEP_ERRORS})
         # Before the navigation: its load event can arrive with its reply.
         self._events.clear()
         self.send("Page.navigate", {"url": url})
         self.wait_event("Page.loadEventFired", time.monotonic() + self.timeout)
+
+    @property
+    def errors(self):
+        """What the page threw and nothing caught, in every document so far."""
+        return self.evaluate("sessionStorage.getItem('uncaught')") if self._session else None
 
     def seen(self):
         return self.evaluate(SEEN)
@@ -93,6 +105,7 @@ def page(monkeypatch):
     monkeypatch.delenv("LD_LIBRARY_PATH", raising=False)
     with Page(shutil.which("chromium"), 60) as browser:
         yield browser
+        assert browser.errors is None
 
 
 @pytest.fixture
@@ -157,6 +170,7 @@ def test_the_open_pane_follows_the_switch_and_keeps_the_draft(review, page):
     page.click("#L3 .marker-btn")
     # Its root is hidden, so the reply is not indented under it.
     assert page.cards("#sidebar") == ["reply open"]
+    page.click("#sidebar .reply-btn")
     page.evaluate("document.querySelector('#sidebar textarea').value = 'half a thought'")
     page.click("#resolved-toggle")
     assert page.cards("#sidebar") == ["root done", "reply open (indented)"]

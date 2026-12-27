@@ -414,8 +414,10 @@ body:not(:has(.file-nav .toc-section)) .nav-col-handle {
 .line-content {
     padding: 0 .5em 0 calc(.5em + var(--md-indent));
     overflow-wrap: break-word;
-    cursor: pointer;
 }
+/* A click shows the comments. */
+.has-comments > .line-content,
+mark.comment-quote { cursor: pointer; }
 
 /* An image is as wide as its file says, which for a screenshot is often wider
  * than the review column (DR-17). */
@@ -693,6 +695,7 @@ body:not(:has(.file-nav .toc-section)) .nav-col-handle {
     width: 2em;
     text-align: center;
     vertical-align: top;
+    user-select: none;
 }
 
 .marker-btn {
@@ -706,6 +709,37 @@ body:not(:has(.file-nav .toc-section)) .nav-col-handle {
     cursor: pointer;
     line-height: 1.5em;
 }
+
+/* DR-36: comments on a block with no text to select. */
+.add-btn {
+    background: none;
+    color: var(--accent);
+    border: 1px solid var(--accent);
+    border-radius: 50%;
+    width: 1.5em;
+    height: 1.5em;
+    font-size: .75rem;
+    line-height: 1;
+    cursor: pointer;
+}
+
+/* DR-36: at the end of the selection, placed by comment_button.js. */
+.comment-here {
+    position: absolute;
+    z-index: 5;
+    padding: .35rem .75rem;
+    background: var(--accent);
+    color: var(--on-accent);
+    border: none;
+    border-radius: 6px;
+    box-shadow: 0 2px 6px var(--control-bg);
+    font: inherit;
+    font-size: .85rem;
+    cursor: pointer;
+    user-select: none;
+    touch-action: manipulation;
+}
+.comment-here[hidden] { display: none; }
 
 /* ── Comment sidebar (desktop) — inline panel ── */
 .comment-sidebar {
@@ -759,6 +793,8 @@ mark.comment-quote {
 }
 .comment-quote-text,
 .comment-quote-preview {
+    max-height: 12em;
+    overflow-y: auto;
     border-left: 3px solid var(--warn-rule);
     color: var(--text-muted);
     font-style: italic;

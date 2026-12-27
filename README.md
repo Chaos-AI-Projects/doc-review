@@ -1,8 +1,8 @@
 # doc-review
 
 Block-anchored markdown review web app. Point it at a directory of markdown, read the files in a
-browser, and attach comments that stay anchored to a block of text as the document is edited around
-them.
+browser, and attach comments that stay anchored to the text you selected as the document is edited
+around them.
 
 It does three things:
 
@@ -66,11 +66,15 @@ The view is three columns on a desktop and stacked panels on a phone:
   every page and the **Contents** button opens it. The file tree and its filter box open from the
   **Files** button.
 - The **document**, one table row per markdown block, with the block's line range in the gutter.
-  A block is a heading, paragraph, list, table, code fence, mermaid diagram or similar. Clicking one
-  opens the comment form for it.
-- A **comment sidebar** showing the comments on the block you clicked, above the form for adding
-  another. It is per-block, not a listing of the whole file. For that, use `GET /api/comments` or
-  `comments_cli.py list`.
+  A block is a heading, paragraph, list, table, code fence, mermaid diagram or similar.
+- A **comment sidebar** showing the comments on the block you clicked. It is per-block, not a listing
+  of the whole file. For that, use `GET /api/comments` or `comments_cli.py list`.
+
+To comment, select text. A **Comment** button appears at the end of the selection, and pressing it
+opens the form. The selection can run across blocks. A block with no text to select, such as an
+image, a diagram or a separator, has a **+** in its margin that comments on the whole block. A click
+on a block shows its comments if it has any, and never opens a form. On a phone they open in a panel
+under the block, and a second tap closes it. Every comment has a **Reply** button.
 
 Relative links between served files are rewritten to `/view` URLs, so a link to a sibling document
 navigates inside the app rather than 404ing.
@@ -138,8 +142,7 @@ separator, does not count.
 Case counts as an edit in rule 2. Markup, punctuation and line breaks do not. A Chinese or Japanese
 character counts as half a word.
 
-The card of an edited comment has an "edited" badge and shows the original text. Commenting on its
-block answers it.
+The card of an edited comment has an "edited" badge and shows the original text.
 
 The page highlights the selected words, the right copy of them when there are several. Of an edited
 comment it highlights every piece that is left, on whichever block each piece is now. A short vertical
@@ -149,8 +152,8 @@ When it cannot be told which copy of the words was selected, the first is highli
 only its marker, and a reply with no selection leaves the highlight to its parent.
 
 The card of a comment on deleted text shows the original text and the last words before it that are
-still there. Its line is the one those words end on, or line 1 when none are left. It is answered with
-the Reply button on the card, because a comment made on that block is about the text that is there now.
+still there. Its line is the one those words end on, or line 1 when none are left. A new comment made
+on that block does not answer it, because it is about the text that is there now.
 
 A detached comment has no `line_start` and no `line_end`. It is listed in a section above the document
 with the text it was written about, and can be answered and resolved there. A reply with no
@@ -262,10 +265,8 @@ out and the server threads the new comment onto whatever its block already carri
 with no `quote`, or to a comment that is `detached` or `deleted`, needs no `line_start` or `line_end`.
 
 Pass `quote` to anchor the comment to a span inside its block rather than the whole block. The
-web UI fills it from the text selected when the block is clicked, and highlights it on render. On a
-phone the tap usually clears the selection first, so the comment lands on the whole block. A
-blank `quote` means the whole block. When the
-block shows the quote more than once, `quote_occurrence` says which copy, counting from 0.
+web UI fills it from the selected text. A blank `quote` means the whole block. When the block shows
+the quote more than once, `quote_occurrence` says which copy, counting from 0.
 
 A comment can run across blocks: `line_start` to `line_end` then reach from the first block to the
 last. Pass the words selected in those two blocks as `quote_first` and `quote_last`, and the range goes

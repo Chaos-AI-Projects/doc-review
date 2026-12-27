@@ -152,21 +152,25 @@
         return new URLSearchParams(window.location.search).get("path") || "";
     }
 
-    /* The comment form for one block.  `quote` is the selected span the new
-     * comment anchors to, or "" for the whole block (DR-7), and `occurrence`
-     * says which copy of it in the block, or null (DR-31). */
-    function commentFormHtml(startLine, endLine, quote, occurrence) {
+    /* The comment form for `anchor`: what selectionAnchor gives for a selection,
+     * or only the lines of a block, for a comment on all of it. */
+    function commentFormHtml(anchor) {
         var frag = formTpl.content.cloneNode(true);
-        var form = frag.querySelector("form");
-        form.querySelector('[name="line_start"]').value = startLine;
-        form.querySelector('[name="line_end"]').value = endLine;
-        var quoteInput = form.querySelector('[name="quote"]');
-        if (quoteInput) quoteInput.setAttribute("value", quote || "");
-        form.querySelector('[name="quote_occurrence"]').value =
-            occurrence === null ? "" : occurrence;
-        var preview = form.querySelector(".comment-quote-preview");
-        if (preview && quote) {
-            preview.textContent = quote;
+        var values = {
+            line_start: anchor.startLine,
+            line_end: anchor.endLine,
+            quote: anchor.quote,
+            quote_occurrence: anchor.occurrence,
+            quote_first: anchor.quoteFirst,
+            quote_last: anchor.quoteLast,
+        };
+        Object.keys(values).forEach(function (name) {
+            frag.querySelector('[name="' + name + '"]')
+                .setAttribute("value", values[name] == null ? "" : values[name]);
+        });
+        if (anchor.quote) {
+            var preview = frag.querySelector(".comment-quote-preview");
+            preview.textContent = anchor.quote;
             preview.removeAttribute("hidden");
         }
         var tmp = document.createElement("div");
@@ -215,24 +219,34 @@
         else box.appendChild(form);
     }
 
+    function marginButton(row, className, title, text) {
+        var btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = className;
+        btn.title = title;
+        btn.textContent = text;
+        row.querySelector(".line-marker").appendChild(btn);
+    }
+
     /* Tint each commented block and put its count in the margin.  view.html
      * draws the same for the default, resolved comments hidden, so the page
-     * does not flash before this runs. */
+     * does not flash before this runs.  A block with no text to select, such as
+     * an image, gets a "+" that comments on all of it (DR-36). */
     function drawRowComments() {
         document.querySelectorAll("#source tr.source-line").forEach(function (row) {
             var line = row.getAttribute("data-line-start");
             var count = visibleAt(line).length;
-            var marker = row.querySelector(".line-marker");
+            var cell = row.querySelector(".line-content");
             row.classList.toggle("has-comments", !!count);
-            marker.textContent = "";
-            if (!count) return;
-            var btn = document.createElement("button");
-            btn.className = "marker-btn";
-            btn.setAttribute("data-line-start", line);
-            btn.setAttribute("data-line-end", row.getAttribute("data-line-end"));
-            btn.title = count + " comment(s)";
-            btn.textContent = String(count);
-            marker.appendChild(btn);
+            row.querySelector(".line-marker").textContent = "";
+            if (count) {
+                marginButton(row, "marker-btn", count + " comment(s)", String(count));
+            }
+            // A block that shows nothing at all, such as an HTML comment, has
+            // an empty cell.
+            if (cell.firstElementChild && !quoteLogic.hasText(cell, document)) {
+                marginButton(row, "add-btn", "Comment on this block", "+");
+            }
         });
     }
     drawRowComments();
@@ -256,58 +270,78 @@
     window.docReviewMarkQuotes = markAllQuotes;
     markAllQuotes();
 
-    /* ── Show comments for a block in the sidebar ── */
+    /* ── The comments of a block, and the form ── */
 
-    function showBlockComments(startLine, endLine, quote, occurrence) {
+    var sidebarHint = sidebar.innerHTML;
+
+    /* Show the cards of the block at `startLine`.  With an `anchor`, the form for
+     * a comment on it goes below them (DR-36). */
+    function showBlock(startLine, endLine, anchor) {
+        var html = blockCardsBox(startLine) + (anchor ? commentFormHtml(anchor) : "");
+        var box = isMobile
+            ? openPanel(startLine, endLine, html) : fillSidebar(startLine, anchor, html);
+        if (!anchor) return;
+        // The form is asked for, so a Comments column that is hidden comes back.
+        if (commentSidebar.classList.contains("col-hidden")) commentsColToggle.click();
+        box.querySelector(".cancel-btn").addEventListener("click", function () {
+            if (isMobile) box.remove();
+            else sidebar.innerHTML = sidebarHint;
+        });
+        box.querySelector("textarea").focus();
+    }
+
+    function fillSidebar(startLine, anchor, html) {
+        var row = document.getElementById("L" + startLine);
+        var endLine = anchor ? anchor.endLine : lineEnd(row);
         var label = startLine === endLine
             ? "Line " + startLine
             : "Lines " + startLine + "-" + endLine;
-        var html = "<h3>" + label + "</h3>" + blockCardsBox(startLine);
-        html += commentFormHtml(startLine, endLine, quote, occurrence);
-
-        sidebar.innerHTML = html;
-
-        var cancelBtn = sidebar.querySelector(".cancel-btn");
-        if (cancelBtn) {
-            cancelBtn.addEventListener("click", function () {
-                sidebar.innerHTML =
-                    '<p class="sidebar-hint">Click a block to add a comment.</p>';
-            });
-        }
-
+        sidebar.innerHTML = "<h3>" + label + "</h3>" + html;
         document.querySelectorAll(".source-line.active").forEach(function (el) {
             el.classList.remove("active");
         });
-        var row = document.getElementById("L" + startLine);
-        if (row) row.classList.add("active");
+        row.classList.add("active");
+        return sidebar;
     }
 
-    /* ── Mobile: toggle inline comment panel under the block ── */
-
-    function showBlockCommentsMobile(startLine, endLine, quote, occurrence) {
+    /* On a phone, a panel under the block that ends at `endLine`.  It spans the
+     * two columns that show: the line numbers are hidden, and a third would take
+     * its width from the text. */
+    function openPanel(startLine, endLine, html) {
         document.querySelectorAll(".inline-comments").forEach(function (el) {
             el.remove();
         });
-
-        var row = document.getElementById("L" + startLine);
-        if (!row) return;
-
-        var html = blockCardsBox(startLine) +
-            commentFormHtml(startLine, endLine, quote, occurrence);
-
         var panel = document.createElement("tr");
         panel.className = "inline-comments";
-        panel.innerHTML = '<td colspan="3">' + html + "</td>";
+        panel.innerHTML = '<td colspan="2">' + html + "</td>";
         panel.style.display = "table-row";
-        row.after(panel);
-
-        var cancelBtn = panel.querySelector(".cancel-btn");
-        if (cancelBtn) {
-            cancelBtn.addEventListener("click", function () {
-                panel.remove();
-            });
-        }
+        document.querySelector('#source tr[data-line-end="' + endLine + '"]').after(panel);
+        return panel;
     }
+
+    /* A second tap on a block puts its cards away, because a panel without a
+     * form has no Cancel.  One with a form stays: it can hold a draft. */
+    function toggleBlock(startLine, endLine) {
+        var open = document.querySelector(".inline-comments");
+        var same = open && open.querySelector(
+            '.block-cards[data-line="' + startLine + '"]'
+        );
+        if (!same) showBlock(startLine, endLine);
+        else if (!open.querySelector("form.comment-form")) open.remove();
+    }
+
+    var hideCommentButton = window.docReviewCommentButton.install(
+        window,
+        function (selection) {
+            return quoteLogic.selectionParts(
+                selection, document.querySelectorAll("#source .line-content"), document
+            );
+        },
+        function (parts) {
+            var anchor = quoteLogic.selectionAnchor(parts);
+            showBlock(anchor.startLine, anchor.endLine, anchor);
+        }
+    );
 
     /* ── Detached comments, above the document (DR-26) ──
      *
@@ -331,8 +365,8 @@
     }
     drawDetached(JSON.parse(document.getElementById("detached-data").textContent));
 
-    /* The comment form, answering one comment whose text is gone.  The server
-     * gives the reply its parent's anchor.  A line only says which block to come
+    /* The comment form, answering one comment.  The server gives the reply its
+     * parent's anchor.  A line only says which block to come
      * back to, so a reply in the detached section sends none. */
     function openReplyForm(button) {
         var cardsBox = button.closest(".block-cards");
@@ -361,38 +395,37 @@
         if (button) openReplyForm(button);
     });
 
-    /* ── Event delegation for block content and markers ── */
+    function lineEnd(row) { return Number(row.getAttribute("data-line-end")); }
+
+    /* The line of the block whose cards answer a click on the block at `line`:
+     * its own, or the one with a comment that reaches into it.  Undefined when
+     * nothing on it is commented. */
+    function cardsLine(line) {
+        return [line].concat(Object.keys(commentsData)).map(Number).find(function (at) {
+            return visibleAt(at).some(function (c) {
+                return at === line || c.marks.some(function (m) { return m.line === line; });
+            });
+        });
+    }
+
+    /* ── Clicks on the document ──
+     *
+     * The "+" of a block with no text opens the form.  A click on a commented
+     * block, or on its marker, shows its comments.  A drag that selects text ends
+     * in a click too, and that one is not a request for them. */
 
     document.addEventListener("click", function (e) {
         if (presenting) return;  // read-only while presenting (#452)
-        var contentEl = e.target.closest(".line-content");
-        var markerEl = e.target.closest(".marker-btn");
-        var lineNumEl = e.target.closest(".line-num");
-
-        var startLine = null;
-        var endLine = null;
-        var el = contentEl || markerEl || lineNumEl;
-        if (el) {
-            startLine = parseInt(el.getAttribute("data-line-start"), 10);
-            endLine = parseInt(el.getAttribute("data-line-end"), 10);
-        }
-
-        if (startLine && endLine) {
-            // Text selected inside the clicked block becomes the anchor
-            // (DR-7); a marker or line-number click is always the whole block.
-            var quote = "";
-            var occurrence = null;
-            if (contentEl && quoteLogic && window.getSelection) {
-                quote = quoteLogic.selectionQuote(window.getSelection(), contentEl);
-                occurrence = quoteLogic.selectionOccurrence(
-                    window.getSelection(), contentEl, quote, document
-                );
-            }
-            if (isMobile) {
-                showBlockCommentsMobile(startLine, endLine, quote, occurrence);
-            } else {
-                showBlockComments(startLine, endLine, quote, occurrence);
-            }
+        var row = e.target.closest("#source tr.source-line");
+        if (!row) return;
+        var startLine = Number(row.getAttribute("data-line-start"));
+        var endLine = lineEnd(row);
+        if (e.target.closest(".add-btn")) {
+            showBlock(startLine, endLine, { startLine: startLine, endLine: endLine });
+        } else if (cardsLine(startLine) && (
+            e.target.closest(".marker-btn") || window.getSelection().isCollapsed
+        )) {
+            toggleBlock(cardsLine(startLine), endLine);
         }
     });
 
@@ -559,6 +592,7 @@
         currentBlocks = blocks;
         deckSpecs = null;  // the new file is a different deck (or none)
         updateHeader(renderer, data);
+        hideCommentButton();
         sourceBody.innerHTML = "";
         sourceBody.appendChild(buildSourceRows(renderer, blocks));
         drawRowComments();
@@ -569,8 +603,7 @@
         document.querySelectorAll(".inline-comments").forEach(function (el) {
             el.remove();
         });
-        sidebar.innerHTML =
-            '<p class="sidebar-hint">Click a block to add a comment.</p>';
+        sidebar.innerHTML = sidebarHint;
         // Keep the embedded blobs consistent with what is on screen.
         setEmbeddedJson("comments-data", commentsData);
         setEmbeddedJson("detached-data", data.detached_comments);
@@ -816,11 +849,11 @@
 
         // Unmount the comment UI — presenting is read-only, so it must not be
         // reachable, not merely invisible.
+        hideCommentButton();
         document.querySelectorAll(".inline-comments").forEach(function (el) {
             el.remove();
         });
-        sidebar.innerHTML =
-            '<p class="sidebar-hint">Click a block to add a comment.</p>';
+        sidebar.innerHTML = sidebarHint;
         document.querySelectorAll(".source-line.active").forEach(function (el) {
             el.classList.remove("active");
         });

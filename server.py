@@ -669,7 +669,7 @@ def _parent_for_new_comment(
     if not block_id:
         return None
     # By the block each comment is displayed on, not the id it was stored with:
-    # clicking the block is how the reader answers what is shown there, and that
+    # commenting on the block is how a caller answers what is shown there, and that
     # includes a comment written before the block was edited (DR-27).  It does not
     # include one on deleted text, which is about no block that is still there.
     placer = _placer_for(conn, target)

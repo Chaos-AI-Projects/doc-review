@@ -64,11 +64,8 @@
         }
         html += '<div class="comment-body">' + escapeHtml(c.body) + "</div>";
         html += '<div class="comment-actions">';
-        if (c.detached || c.deleted) {
-            // Any other comment is answered by clicking its block.
-            html += '<button type="button" class="reply-btn" data-comment-id="' +
-                c.id + '">Reply</button>';
-        }
+        html += '<button type="button" class="reply-btn" data-comment-id="' +
+            c.id + '">Reply</button>';
         html += c.resolved
             ? actionForm(c.id, "unresolve", "Unresolve", path)
             : actionForm(c.id, "resolve", "Resolve", path);
