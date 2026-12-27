@@ -417,5 +417,5 @@ def test_the_help_says_when_a_line_is_not_needed():
         [sys.executable, "comments_cli.py", "post", "--help"],
         capture_output=True, text=True, check=True, cwd=Path(__file__).parent,
     ).stdout
-    says = "Required, except on a reply to a comment whose text is gone"
-    assert " ".join(out.split()).count(says) == 2
+    assert " ".join(out.split()).count("Required, except on a reply") == 2
+    assert "text is gone" not in " ".join(out.split())

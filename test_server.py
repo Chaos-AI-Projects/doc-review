@@ -1583,8 +1583,10 @@ class TestPostApiComments:
         assert self._post(client, source_dir, quote="  \n ").json()["quote"] is None
         assert self._post(client, source_dir).json()["quote"] is None
 
-    def test_overlong_quote_is_refused(self, client, source_dir):
-        assert self._post(client, source_dir, quote="x" * 2001).status_code == 422
+    def test_a_long_quote_is_kept_whole(self, client, source_dir):
+        """DR-36: refusing it would cost him the comment he typed."""
+        long = "word " * 5000 + "end"
+        assert self._post(client, source_dir, quote=long).json()["quote"] == long
 
     def test_form_route_stores_the_quote(self, client, source_dir):
         from file_id import derive_file_id
@@ -5211,7 +5213,7 @@ class TestCrossBlockOrCrossFileExplicitParent:
     observability.)
     """
 
-    def _post(self, client, parent_id, *, path="doc.md", line_start=5):
+    def _post(self, client, parent_id, *, path="doc.md", line_start=5, **over):
         return client.post(
             "/api/comments",
             json={
@@ -5222,6 +5224,7 @@ class TestCrossBlockOrCrossFileExplicitParent:
                 "author": "tester",
                 "body": "a deliberate reply to a comment elsewhere",
                 "parent_id": parent_id,
+                **over,
             },
         )
 
@@ -5913,11 +5916,11 @@ class TestCrossBlockOrCrossFileExplicitParent:
 
     @pytest.mark.parametrize("lines", [{}, {"line_start": 5}, {"line_end": 5}])
     def test_any_other_comment_needs_its_lines(self, anchored, lines):
-        """An attached parent does not excuse a missing line, nor does none."""
+        """A reply with a selection is about that, so it needs them too."""
         client = anchored["client"]
         root = _post_json_comment(client, line_start=5, body="a real root")
-        for parent in ({}, {"parent_id": root["id"]}):
-            form = {"file_id": "fid", "path": "doc.md", "body": "r", **lines, **parent}
+        for other in ({}, {"parent_id": root["id"], "quote": "target"}):
+            form = {"file_id": "fid", "path": "doc.md", "body": "r", **lines, **other}
             for resp in (
                 client.post("/api/comments", json=form),
                 client.post("/comment", data=form, follow_redirects=False),
@@ -5925,17 +5928,18 @@ class TestCrossBlockOrCrossFileExplicitParent:
                 assert resp.status_code == 422, resp.text
                 assert resp.json()["detail"] == (
                     "line_start and line_end are required, "
-                    "except on a reply to a comment whose text is gone"
+                    "except on a reply with no quote, or to a comment whose text is gone"
                 )
         assert len(client.get("/api/comments?path=doc.md").json()) == 1
 
-    def test_a_reply_to_an_attached_parent_keeps_its_own_anchor(self, anchored):
-        """Only a detached parent lends its anchor."""
+    def test_a_reply_with_a_selection_keeps_its_own_anchor(self, anchored):
+        """An attached parent lends its anchor to one without (DR-36)."""
         client = anchored["client"]
         root = _post_json_comment(client, line_start=5, line_end=7, body="a real root")
-        resp = self._post(client, root["id"])
-        assert resp.status_code == 201, resp.text
-        assert resp.json()["line_end"] == 5
+        for over, line_end in (({}, 7), ({"quote": "target"}, 5)):
+            resp = self._post(client, root["id"], **over)
+            assert resp.status_code == 201, resp.text
+            assert resp.json()["line_end"] == line_end
 
 
     def test_a_between_blocks_row_takes_the_last_block_above_not_the_first(
@@ -9221,7 +9225,8 @@ class TestEditedCommentOnThePage:
 
         reply = post(7)
         assert reply.status_code == 201, reply.text
-        assert reply.json()["anchor_text"] != FOUND_BY, "it answers the new wording"
+        assert reply.json()["anchor_text"] == edited["row"]["anchor_text"], (
+            "it goes where the comment it answers goes")
         assert post(5).status_code == 422
 
     def test_the_latest_comment_on_the_block_is_answered(self, anchored):
@@ -9970,3 +9975,241 @@ class TestMarks:
         payload = self.client.get("/api/source?path=doc.md").json()
         [c] = payload["comments_by_block"]["5"]
         assert c["marks"] == [{"line": 5, "text": "one copy", "copy": 0, "gap": False}]
+
+
+class TestAcrossBlocks:
+    """DR-36: one comment on a selection that runs across blocks."""
+
+    INTRO = "The opening paragraph says what this is."
+    TEXT = "The server keeps one copy of every version it has shown."
+    NEXT = "The closing paragraph says what comes after that."
+    DOC = f"# The title of it all\n\n{INTRO}\n\n{TEXT}\n\n{NEXT}\n"
+    RANGE = f"says what this is.\n\n{TEXT}\n\nThe closing paragraph"
+
+    @pytest.fixture(autouse=True)
+    def _doc(self, anchored):
+        self.client, self.doc, self.db = anchored["client"], anchored["doc"], anchored["db"]
+        self.doc.write_text(self.DOC)
+
+    def _post(self, start=3, end=7, **over):
+        """From the middle of INTRO to the middle of NEXT."""
+        resp = self.client.post("/api/comments", json={
+            "file_id": "f", "path": "doc.md", "line_start": start, "line_end": end,
+            "body": "b", "quote": self.RANGE, "quote_first": "says what this is.",
+            "quote_last": "The closing paragraph", **over,
+        })
+        assert resp.status_code == 201, resp.text
+        return resp.json()
+
+    def _listed(self, text=None):
+        if text is not None:
+            self.doc.write_text(text)
+        return sorted(self.client.get("/api/comments?path=doc.md").json(),
+                      key=lambda c: c["id"])
+
+    def _seen(self, text=None):
+        """``(state, lines, marks)`` of the only comment, now the file is *text*."""
+        [c] = self._listed(text)
+        states = [s for s in ("edited", "deleted", "detached") if c[s]]
+        assert len(states) <= 1
+        return (
+            (states or ["attached"])[0], (c["line_start"], c["line_end"]),
+            [(m["line"], m["text"]) for m in c["marks"] if not m["gap"]],
+        )
+
+    MARKS = [(3, "says what this is"), (5, TEXT), (7, "The closing paragraph")]
+
+    def test_one_range_covers_them(self):
+        c = self._post()
+        assert self.DOC[c["range_start"]:c["range_end"]] == "says what this is.\n\n" + (
+            f"{self.TEXT}\n\nThe closing paragraph")
+        assert c["anchor_text"] == self.INTRO, "the block columns name the first block"
+
+    def test_every_block_it_touches_is_marked(self):
+        self._post()
+        state, lines, marks = self._seen()
+        assert (state, lines) == ("attached", (3, 7))
+        assert [(n, text.rstrip(".")) for n, text in marks] == [
+            (n, text.rstrip(".")) for n, text in self.MARKS]
+
+    def test_the_web_form(self):
+        resp = self.client.post("/comment", data={
+            "file_id": "f", "path": "doc.md", "line_start": "3", "line_end": "5",
+            "body": "b", "quote": "is. The server", "quote_first": "is.",
+            "quote_last": "The server",
+        }, follow_redirects=False)
+        assert resp.status_code == 303
+        [c] = self._listed()
+        assert c["range_text"] == "is.\n\nThe server"
+
+    @pytest.mark.parametrize("start, end, expected", [
+        (3, 5, f"{INTRO}\n\n{TEXT}"),
+        (3, 6, f"{INTRO}\n\n{TEXT}"),  # line 6 is blank
+        (3, 99, f"{INTRO}\n\n{TEXT}\n\n{NEXT}"),
+        (5, 5, TEXT),
+        (5, 3, TEXT),
+    ])
+    def test_lines_alone_are_the_blocks_they_touch(self, start, end, expected):
+        """What a caller with no browser gives."""
+        self._post(start, end, quote=None, quote_first=None, quote_last=None)
+        [c] = self._listed()
+        assert c["range_text"] == expected
+
+    def test_lines_across_blocks_are_marked_and_one_block_is_not(self):
+        plain = {"quote": None, "quote_first": None, "quote_last": None}
+        self._post(3, 5, **plain)
+        self._post(7, 7, **plain)
+        both, one = self._listed()
+        assert [m["line"] for m in both["marks"]] == [3, 5]
+        assert one["marks"] == []
+
+    def test_the_ends_say_nothing_about_a_selection_in_one_block(self):
+        self._post(5, 5, quote="one copy", quote_first="The", quote_last="shown")
+        assert self._listed()[0]["range_text"] == "one copy"
+
+    # -- carried through edits --
+
+    def test_text_put_in_above_moves_it_all(self):
+        self._post()
+        state, lines, marks = self._seen("New.\n\n" + self.DOC)
+        assert (state, lines) == ("attached", (5, 9))
+        assert [n for n, _ in marks] == [5, 7, 9]
+
+    def test_an_edit_in_its_last_block_is_an_edit_of_it(self):
+        self._post(quote_last="The closing paragraph says what")
+        edited = self.DOC.replace("closing paragraph says", "closing part says")
+        state, lines, marks = self._seen(edited)
+        assert (state, lines) == ("edited", (3, 7))
+        assert [n for n, _ in marks] == [3, 5]
+
+    def test_an_edit_after_its_end_is_none_of_its_business(self):
+        self._post(quote_last="The closing paragraph says")
+        edited = self.DOC.replace("comes after that", "is next")
+        assert self._seen(edited)[:2] == ("attached", (3, 7))
+
+    def test_a_block_that_is_gone_from_the_middle(self):
+        self._post()
+        state, lines, marks = self._seen(self.DOC.replace(f"{self.TEXT}\n\n", ""))
+        assert (state, lines) == ("edited", (3, 5))
+        assert [n for n, _ in marks] == [3, 5]
+
+    def test_the_card_is_on_the_first_block_that_is_left(self):
+        self._post()
+        state, lines, marks = self._seen(self.DOC.replace(f"{self.INTRO}\n\n", ""))
+        assert (state, lines) == ("edited", (3, 5))
+        assert [n for n, _ in marks] == [3, 5]
+        payload = self.client.get("/api/source?path=doc.md").json()
+        assert [line for line, group in payload["comments_by_block"].items() if group] == ["3"]
+
+    def test_it_is_deleted_when_all_of_it_is(self):
+        self._post()
+        [c] = self._listed("# The title of it all\n\nNew.\n")
+        assert (c["deleted"], c["deleted_after"]) == (True, "The title of it all")
+        assert [m["gap"] for m in c["marks"]] == [True]
+        assert self._seen("")[0] == "detached"
+
+    def test_the_place_it_was_is_where_it_started(self):
+        """Four words over the edge of two blocks are left, too few for either."""
+        self._post()
+        [c] = self._listed("# The title of it all\n\nNew this is. The server new.\n")
+        assert (c["deleted"], c["deleted_after"]) == (True, "The title of it all")
+
+    def test_a_part_that_moved_is_searched_for_by_its_own_words(self):
+        self._post(3, 5, quote_last="The server keeps one copy")
+        moved = "The server keeps one copy, and as of today there is nothing else to tell you."
+        text = self.DOC.replace(f"{self.TEXT}\n\n", "").replace("# The", f"{moved}\n\n# The")
+        assert [n for n, _ in self._seen(text)[2]] == [5, 1]
+        [c] = self._listed()
+        assert (c["edited"], c["line_start"], c["line_end"]) == (True, 5, 5)
+
+    def test_blocks_that_changed_places(self):
+        """Its last block is above its first one now, and the lines still make sense."""
+        self._post()
+        state, lines, marks = self._seen(
+            f"# The title of it all\n\n{self.NEXT}\n\n{self.TEXT}\n\n{self.INTRO}\n")
+        assert (state, lines) == ("attached", (7, 7))
+        assert sorted(n for n, _ in marks) == [3, 5, 7]
+
+    def test_a_separator_inside_it_has_no_say(self):
+        self.doc.write_text(f"{self.INTRO}\n\n---\n\n{self.TEXT}\n")
+        self._post(1, 5, quote_last="The server keeps one copy")
+        assert self._seen(f"{self.INTRO}\n\n{self.TEXT}\n")[:2] == ("attached", (1, 3))
+
+    PLAIN = {"quote": None, "quote_first": None, "quote_last": None}
+
+    def test_a_range_of_separators_only_is_still_placed(self):
+        self.doc.write_text(f"{self.INTRO}\n\n---\n\n---\n")
+        self._post(3, 5, **self.PLAIN)
+        assert self._seen(f"{self.INTRO}\n\n---\n\n\n\n---\n")[:2] == ("attached", (3, 7))
+
+    # -- threads --
+
+    def test_a_reply_takes_its_range(self):
+        root = self._post()
+        reply = self._post(3, 3, parent_id=root["id"], quote=None,
+                           quote_first=None, quote_last=None)
+        for column in ("line_end", "anchor_text", "base_version", "range_start", "range_end"):
+            assert reply[column] == root[column] is not None, column
+        first, second = self._listed(self.DOC.replace("The closing", "That closing"))
+        assert (first["edited"], second["edited"]) == (True, True)
+        assert first["marks"] and second["marks"] == []
+
+    def test_a_reply_needs_no_lines(self):
+        root = self._post()
+        reply = self._post(None, None, parent_id=root["id"], quote=None,
+                           quote_first=None, quote_last=None)
+        assert reply["range_end"] == root["range_end"]
+
+    def test_a_reply_with_a_selection_has_its_own_range(self):
+        root = self._post()
+        self._post(3, 3, parent_id=root["id"], quote="opening paragraph")
+        _, reply = self._listed()
+        assert reply["range_text"] == "opening paragraph"
+        assert [m["text"] for m in reply["marks"]] == ["opening paragraph"]
+
+    def test_a_new_comment_joins_the_thread_where_it_starts(self):
+        there = self._post(3, 3, quote="opening")
+        version = self.client.get("/api/source?path=doc.md").json()["version"]
+        assert self._post()["parent_id"] == there["id"]
+        # The same when the page he selected it on is out of date.
+        self.doc.write_text("New.\n\n" + self.DOC)
+        assert self._post(version=version)["parent_id"] == there["id"] + 1
+
+    # What is said on its first block is in the same thread, and is not about the same text.
+
+    @pytest.mark.parametrize("across", [
+        {**PLAIN},
+        {"quote": "is. The server", "quote_first": "is.", "quote_last": "The server"},
+    ])
+    def test_it_is_not_placed_as_the_comment_it_joins(self, across):
+        one = self._post(3, 3, **self.PLAIN)
+        assert self._post(3, 5, **across)["parent_id"] == one["id"]
+        first, both = self._listed()
+        assert (first["marks"], [m["line"] for m in both["marks"]]) == ([], [3, 5])
+        first, both = self._listed(self.DOC.replace(f"{self.INTRO}\n\n", ""))
+        assert (first["deleted"], both["deleted"], both["edited"]) == (True, False, True)
+        assert both["line_start"] == 3
+
+    @pytest.mark.parametrize("one", [{**PLAIN}, {**PLAIN, "quote": "opening"}])
+    def test_the_comment_that_joins_it_is_not_placed_as_it(self, one):
+        both = self._post()
+        assert self._post(3, 3, **one)["parent_id"] == both["id"]
+        _, single = self._listed()
+        assert (single["line_start"], single["line_end"]) == (3, 3)
+        _, single = self._listed(self.DOC.replace("closing paragraph", "last part"))
+        assert single["edited"] is False
+        _, single = self._listed(self.DOC.replace(f"{self.INTRO}\n\n", ""))
+        assert single["deleted"] is True
+
+    def test_two_that_start_in_one_block_and_end_in_others(self):
+        self._post(3, 5, **self.PLAIN)
+        self._post(3, 7, **self.PLAIN)
+        short, long = self._listed(self.DOC.replace(self.NEXT, "New."))
+        assert (short["edited"], long["edited"]) == (False, True)
+
+    def test_a_short_part_is_placed_by_its_own_words(self):
+        """The one it joins is on the other half of a block that was split."""
+        self._post(3, 3, **{**self.PLAIN, "quote": "The opening"})
+        self._post(3, 5, quote="is. The server", quote_first="is.", quote_last="The server")
+        first, both = self._listed(self.DOC.replace("says what", "says\n\nwhat", 1))
+        assert (first["line_start"], both["line_start"]) == (3, 5)

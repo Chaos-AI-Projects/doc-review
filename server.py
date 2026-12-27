@@ -36,6 +36,7 @@ from markupsafe import Markup
 from carry import MIN_RUN, carry, weight
 from char_range import (
     carry_over_spaces,
+    blocks_range,
     comment_range,
     is_on_page,
     only_copy_on_page,
@@ -370,10 +371,13 @@ def _block_anchor_for_new_comment(
     target: Path,
     source: str,
     line_start: int,
+    line_end: int | None = None,
     selected: str | None = None,
     occurrence: int | None = None,
+    quote_first: str | None = None,
+    quote_last: str | None = None,
 ) -> dict:
-    """The block-anchor columns for a comment on *line_start* of *source*.
+    """The block-anchor columns for a comment on these lines of *source*.
 
     ``block_id``, ``block_offset``, ``block_context``, ``anchor_text``,
     ``range_start`` and ``range_end``, as ``create_comment()`` takes them; empty
@@ -402,12 +406,23 @@ def _block_anchor_for_new_comment(
     So is the anchor text (DR-25), the block's whole source: the id is a hash of
     it, so once the block is edited nothing else says what the comment was about.
 
-    The range is the selected words, or the whole block (DR-31).
+    The range is the selected words, or the whole block (DR-31).  When the lines
+    reach into a later block it goes on to there (DR-36), and every other column
+    names the block it starts in.
     """
-    block = _block_at_line(_anchor_blocks(source, target), line_start)
+    blocks = _anchor_blocks(source, target)
+    block = _block_at_line(blocks, line_start)
     if block is None:
         return {}
-    range_start, range_end = comment_range(source, block, selected, occurrence)
+    last = [
+        b for b in blocks if b["start_line"] <= max(line_start, line_end or 0)
+    ][-1]
+    if last is block:
+        range_start, range_end = comment_range(source, block, selected, occurrence)
+    else:
+        range_start, range_end = blocks_range(
+            source, block, last, quote_first, quote_last
+        )
     return {
         "block_id": block["block_id"],
         "block_offset": normalized_offset(
@@ -420,26 +435,12 @@ def _block_anchor_for_new_comment(
     }
 
 
-# A selection is a phrase or a few sentences.  Anything longer is a client bug
-# or a paste, and storing it would bloat every listing of the file.
-MAX_QUOTE_CHARS = 2000
-
-
 def _quote_for_new_comment(raw: str | None) -> str | None:
-    """The selected span a comment is anchored to, or None for the whole block.
+    """The selected span a comment is anchored to, or None when it has none (DR-7).
 
-    DR-7.  A blank selection is no selection: the comment falls back to its
-    block, exactly as every comment written before DR-7 does.
+    A blank selection is no selection.
     """
-    if raw is None or not raw.strip():
-        return None
-    text = raw.strip()
-    if len(text) > MAX_QUOTE_CHARS:
-        raise HTTPException(
-            status_code=422,
-            detail=f"quote is longer than {MAX_QUOTE_CHARS} characters",
-        )
-    return text
+    return (raw or "").strip() or None
 
 
 def _fits_sqlite_integer(value: int) -> bool:
@@ -814,10 +815,14 @@ class _BlockFinder:
             seen.add(comment["id"])
             parent_id = comment.get("parent_id")
             parent = self._comment_by_id(parent_id) if parent_id else None
-            if parent is None or _digest_of(parent) != _digest_of(comment):
+            if parent is None or not self._on_same_text(parent, comment):
                 break
             comment = parent
         return comment
+
+    def _on_same_text(self, parent: dict, reply: dict) -> bool:
+        """True when the two were written on one block, reading the same."""
+        return _digest_of(parent) == _digest_of(reply)
 
     def unchanged(self, comment: dict) -> dict | None:
         """The block that a comment's stored id names (#467).
@@ -887,6 +892,8 @@ class _Place(NamedTuple):
     deleted_at: int | None = None
     # The last words before it that are still there.
     deleted_after: str = ""
+    # The last block it is on, when it runs across several (DR-36).
+    last: dict | None = None
 
 
 def _starts_of(source: str, blocks: list[dict]) -> list[int]:
@@ -898,10 +905,10 @@ def _starts_of(source: str, blocks: list[dict]) -> list[int]:
 
 
 @functools.lru_cache(maxsize=64)
-def _outline(source: str, target: Path) -> tuple[list[str], list[int]]:
-    """The digest and the start of each block of *source*."""
+def _outline(source: str, target: Path) -> tuple[list[str], list[int], list[dict]]:
+    """The digest and the start of each block of *source*, and the blocks."""
     blocks = _anchor_blocks(source, target)
-    return [_digest_of(b) for b in blocks], _starts_of(source, blocks)
+    return [_digest_of(b) for b in blocks], _starts_of(source, blocks), blocks
 
 
 def _lead(old: list[str], i: int, new: list[str], j: int) -> int:
@@ -944,6 +951,10 @@ class _Placer(_BlockFinder):
         4. The text is gone, and the place is where it used to be.
         5. Nowhere: the file is empty or gone.
 
+        A range across blocks is placed block by block (``_parts()``).  It is
+        edited when a part is edited or gone, and its card is on the first part
+        that is left (DR-36).
+
         A row with no range, or whose version is not kept, has only ``find()``.
         """
         if not comment.get("block_id"):
@@ -952,6 +963,13 @@ class _Placer(_BlockFinder):
         base = self._base_of(comment)
         if base is None:
             return _Place(*self.find(comment))
+        parts = [self.place(part) for part in self._parts(comment)]
+        if parts:
+            left = [part.block for part in parts if part.block is not None]
+            if not left:
+                return parts[0]
+            edited = len(left) < len(parts) or any(part.edited for part in parts)
+            return _Place(left[0], edited, last=left[-1])
         block = self._same_copy(base, comment)
         if block is not None:
             return _Place(block)
@@ -973,6 +991,47 @@ class _Placer(_BlockFinder):
             deleted_at=end, deleted_after=" ".join(self._source[start:end].split())
         )
 
+    def _on_same_text(self, parent: dict, reply: dict) -> bool:
+        """And across blocks, on the same range: the first block is not all of it."""
+        def text(comment):
+            return comment["base_version"], comment["range_start"], comment["range_end"]
+
+        return super()._on_same_text(parent, reply) and (
+            text(parent) == text(reply)
+            or not (self._parts(parent) or self._parts(reply))
+        )
+
+    def _parts(self, comment: dict) -> list[dict]:
+        """*comment* as one comment on each block its range touches (DR-36).
+
+        Empty for one inside a single block, which is its own only part.  A block
+        without words, such as a separator, is left out if another has some:
+        nothing tells it from the next one, so it cannot say what was edited.
+        """
+        base = self._base_of(comment)
+        if base is None:
+            return []
+        _, starts, blocks = _outline(base, self._target)
+        parts = []
+        for at, block in zip(starts, blocks):
+            start = max(at, comment["range_start"])
+            end = min(at + len(block["raw"]), comment["range_end"])
+            if start < end:
+                shown = range_on_page(block, start - at, end - at)
+                parts.append({
+                    **comment,
+                    "parent_id": None,  # its own text places it
+                    "quote": shown and shown["text"],
+                    "block_id": block["block_id"],
+                    "block_context": block["block_context"],
+                    "anchor_text": block["raw"],
+                    "range_start": start,
+                    "range_end": end,
+                })
+        if len(parts) < 2:
+            return []
+        return [p for p in parts if weight(self.range_text(p))] or parts
+
     def _same_copy(self, base: str, comment: dict) -> dict | None:
         """The block that *comment*'s block of *base* is now, if it is unchanged.
 
@@ -981,7 +1040,7 @@ class _Placer(_BlockFinder):
         off the copy that is left.
         """
         digest = _digest_of(comment)
-        old, starts = _outline(base, self._target)
+        old, starts, _ = _outline(base, self._target)
         new = [_digest_of(block) for block in self._blocks]
         olds = [i for i, d in enumerate(old) if d == digest]
         news = [j for j, d in enumerate(new) if d == digest]
@@ -1001,10 +1060,18 @@ class _Placer(_BlockFinder):
 
         A comment on a whole block that is unchanged has none, because the block's
         marker says it.  Nor has a reply with no selection, whose parent has them.
+        One across blocks marks each block it touches, also a whole one.
         """
         if place.deleted_at is not None:
             return [self._gap(place.deleted_at, line)]
         quote, range_text = comment["quote"], self.range_text(comment)
+        parts = self._parts(comment)
+        if parts and (quote or self._searched_for(comment) is comment):
+            return [
+                mark for part in parts
+                if (on := self.place(part)).block is not None
+                for mark in self.marks(part, on, on.block["start_line"])
+            ]
         if quote and range_text in (None, comment["anchor_text"]):
             # Which copy he selected is not known, so his range is the whole block.
             if not place.edited or is_on_page(place.block, quote):
@@ -1118,6 +1185,8 @@ def _new_comment_anchor(
     parent_id: int | None,
     selected: str | None,
     occurrence: int | None,
+    quote_first: str | None,
+    quote_last: str | None,
     version: str | None,
 ) -> dict:
     """Where a new comment goes: its thread, lines, block and range, as stored.
@@ -1127,10 +1196,11 @@ def _new_comment_anchor(
     was opened.  With no version, or one no longer kept, that is the file on
     disk.  The thread is the one on the block that shows the comment now.
 
-    A reply to a comment that is detached, or on deleted text, takes its parent's
-    anchor (DR-26).  The two are about the same lost text, so they have to be
-    placed together from then on, and a line given with such a reply has nothing
-    to say about it.  Every other comment needs its lines.
+    A reply takes its parent's anchor when it has no selection (DR-36), and also
+    when the parent is detached or on deleted text (DR-26).  The two are about the
+    same text, so they have to be placed together from then on, and a line given
+    with such a reply only has to be on the parent's block.  Every other comment
+    needs its lines.
     """
     try:
         on_disk = target.read_text(encoding="utf-8", errors="replace")
@@ -1142,7 +1212,8 @@ def _new_comment_anchor(
     anchor = {}
     if line_start is not None and base is not None:
         anchor = _block_anchor_for_new_comment(
-            target, base, line_start, selected, occurrence
+            target, base, line_start, line_end, selected, occurrence,
+            quote_first, quote_last,
         )
     shown_on = anchor.get("block_id")
     if shown_on:
@@ -1161,7 +1232,9 @@ def _new_comment_anchor(
     )
     if parent_id:
         parent = get_comment(conn, thread_on)
-        if parent["block_id"] and _placer_for(conn, target).place(parent).block is None:
+        if parent["block_id"] and (
+            selected is None or _placer_for(conn, target).place(parent).block is None
+        ):
             return {
                 "parent_id": thread_on,
                 **{column: parent[column] for column in (
@@ -1174,7 +1247,7 @@ def _new_comment_anchor(
         raise HTTPException(
             status_code=422,
             detail="line_start and line_end are required, "
-            "except on a reply to a comment whose text is gone",
+            "except on a reply with no quote, or to a comment whose text is gone",
         )
     return {
         "parent_id": thread_on,
@@ -1215,7 +1288,7 @@ def _resolve_comment_blocks(
 
     for c in comments:
         places[c["id"]] = placer.place(c)
-        block, c["edited"], deleted_at, after = places[c["id"]]
+        block, c["edited"], deleted_at, after, last = places[c["id"]]
         c["deleted"] = deleted_at is not None
         c["deleted_after"] = after or None
         c["range_text"] = placer.range_text(c)
@@ -1240,6 +1313,10 @@ def _resolve_comment_blocks(
             c["line_end"] = max(c["line_start"], min(c["line_end"], total_lines))
         else:
             group_of[c["id"]] = block["start_line"]
+            if last is not None:
+                c["line_start"] = block["start_line"]
+                c["line_end"] = max(block["end_line"], last["end_line"])
+                continue
             if _digest_of(block) != _digest_of(c):
                 c["line_start"], c["line_end"] = block["start_line"], block["end_line"]
                 continue
@@ -1492,6 +1569,9 @@ async def add_comment(
     # Not named ``quote``: that would shadow urllib's quote() in the redirect.
     selected: str | None = Form(None, alias="quote"),
     quote_occurrence: int | None = Form(None),
+    # The part of the quote in the first block it touches, and in the last (DR-36).
+    quote_first: str | None = Form(None),
+    quote_last: str | None = Form(None),
     version: str | None = Form(None),
 ):
     """Create a comment (or reply) and redirect back to the file view."""
@@ -1515,6 +1595,8 @@ async def add_comment(
                 parent_id=parent_id,
                 selected=selected,
                 occurrence=quote_occurrence,
+                quote_first=quote_first,
+                quote_last=quote_last,
                 version=version,
             ),
         )
@@ -1592,6 +1674,8 @@ class _CommentCreate(BaseModel):
     parent_id: int | None = None
     quote: str | None = None
     quote_occurrence: int | None = None
+    quote_first: str | None = None
+    quote_last: str | None = None
     version: str | None = None
 
 
@@ -1618,6 +1702,8 @@ async def api_post_comment(payload: _CommentCreate, request: Request):
                 parent_id=payload.parent_id,
                 selected=selected,
                 occurrence=payload.quote_occurrence,
+                quote_first=payload.quote_first,
+                quote_last=payload.quote_last,
                 version=payload.version,
             ),
         )

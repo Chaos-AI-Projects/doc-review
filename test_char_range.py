@@ -4,6 +4,7 @@ import pytest
 
 from char_range import (
     _in_order,
+    blocks_range,
     comment_range,
     is_on_page,
     only_copy_on_page,
@@ -264,3 +265,25 @@ def test_a_table_record_on_the_page():
 def test_the_text_of_the_page():
     [block] = render_markdown_blocks("a **b** &lt; [c](d.md)\n")
     assert page_text(block).strip() == "a b < c"
+
+
+ACROSS = "Say the cat and the **dog**.\n\n![the dog](d.png)\n\nThe end of the end.\n"
+
+
+@pytest.mark.parametrize("first, last, expected", [
+    # Nothing to go by, so it is the blocks from edge to edge.
+    (None, None, ACROSS.strip()),
+    ("dog.", "The end", ACROSS[ACROSS.index("dog**"):ACROSS.index(" of the")]),
+    # A selection that goes on starts at the last copy, and ends at the first.
+    ("the dog.", "The", ACROSS[ACROSS.index("the **dog"):ACROSS.index(" end of")]),
+    ("the", None, ACROSS[ACROSS.index("the **dog"):].strip()),
+    (None, "end", ACROSS[:ACROSS.index(" of the")]),
+    # An end that cannot be matched widens to its own block, and only that one.
+    ("the fox", "The end", ACROSS[:ACROSS.index(" of the")]),
+    ("dog.", "the fox", ACROSS[ACROSS.index("dog**"):].strip()),
+    ("...", "?", ACROSS.strip()),
+])
+def test_a_selection_across_blocks_goes_from_end_to_end(first, last, expected):
+    blocks = render_markdown_blocks(ACROSS, None)
+    start, end = blocks_range(ACROSS, blocks[0], blocks[-1], first, last)
+    assert ACROSS[start:end] == expected

@@ -110,8 +110,8 @@ comment hides that comment only: an open reply to it stays. The API,
 The interesting part is where a comment goes when the document changes. Each comment records what it
 is about as a character range: `range_start` and `range_end` count characters in the text of the
 version it was written on, `base_version`. The range is the selected words, or the whole block when
-nothing was selected or the selection cannot be told from a copy of it. It is written once and never
-moved. On every read, `carry.py` compares that version with the file as it is on disk now, word by
+nothing was selected or the selection cannot be told from a copy of it. It can run across blocks. It
+is written once and never moved. On every read, `carry.py` compares that version with the file as it is on disk now, word by
 word. The first rule that answers wins:
 
 1. The comment's block is still there, unchanged. The comment is on it, wherever it has moved to. When
@@ -129,6 +129,11 @@ word. The first rule that answers wins:
 4. The text is gone. The comment is on **deleted text**, and its card is drawn on the block that the
    text used to follow.
 5. The file is empty or gone. The comment is **detached**.
+
+A range across blocks is placed one block at a time, by the same rules. The comment is on the first of
+those blocks that is left, and every one of them is highlighted. It is **edited** when a part is
+edited or gone, and on **deleted text** only when every part is. A part without words, such as a
+separator, does not count.
 
 Case counts as an edit in rule 2. Markup, punctuation and line breaks do not. A Chinese or Japanese
 character counts as half a word.
@@ -148,8 +153,9 @@ still there. Its line is the one those words end on, or line 1 when none are lef
 the Reply button on the card, because a comment made on that block is about the text that is there now.
 
 A detached comment has no `line_start` and no `line_end`. It is listed in a section above the document
-with the text it was written about, and can be answered and resolved there. A reply to a comment that
-is detached or on deleted text takes its parent's anchor. No comment is ever put on whatever text is at
+with the text it was written about, and can be answered and resolved there. A reply with no
+selection takes its parent's anchor, and so does any reply to a comment that is detached or on deleted
+text. No comment is ever put on whatever text is at
 its old line.
 
 A comment without a range has only the search in rule 3, and is detached when that finds nothing.
@@ -201,7 +207,7 @@ JavaScript.
 | Route | Body | Purpose |
 | --- | --- | --- |
 | `GET /api/comments?path=<rel>` | — | Comments for a file, placed against the current text and sorted by line, detached ones last. |
-| `POST /api/comments` | JSON | Create a comment or reply. Returns the created comment with `201`. `422` if `parent_id` names no comment, or one on another file or block, and if the lines are missing on anything but a reply to a comment whose text is gone. |
+| `POST /api/comments` | JSON | Create a comment or reply. Returns the created comment with `201`. `422` if `parent_id` names no comment, or one on another file or block, and if the lines are missing on anything but a reply with no `quote`, or to a comment whose text is gone. |
 | `GET /api/source?path=<rel>` | — | Raw source, TOC, file id, version and comments for a file, without rendered blocks. |
 | `GET /api/blame?path=<rel>` | — | Per-line git blame for a tracked file. `404` when untracked, `502` when git does not answer. |
 | `POST /api/render` | JSON | Parse `{"source": "..."}` and return each block's `start_line` and `end_line`. |
@@ -252,14 +258,18 @@ curl -X POST http://127.0.0.1:28080/api/comments \
 ```
 
 `file_id` comes from `GET /api/source`. Pass `parent_id` to reply to a specific comment; leave it
-out and the server threads the new comment onto whatever its block already carries. A reply to a
-comment that is `detached` or `deleted` needs no `line_start` or `line_end`.
+out and the server threads the new comment onto whatever its block already carries. A reply
+with no `quote`, or to a comment that is `detached` or `deleted`, needs no `line_start` or `line_end`.
 
 Pass `quote` to anchor the comment to a span inside its block rather than the whole block. The
 web UI fills it from the text selected when the block is clicked, and highlights it on render. On a
 phone the tap usually clears the selection first, so the comment lands on the whole block. A
-blank `quote` means the whole block, and one over 2000 characters is refused with `422`. When the
+blank `quote` means the whole block. When the
 block shows the quote more than once, `quote_occurrence` says which copy, counting from 0.
+
+A comment can run across blocks: `line_start` to `line_end` then reach from the first block to the
+last. Pass the words selected in those two blocks as `quote_first` and `quote_last`, and the range goes
+from the one to the other. Without them it is the blocks from edge to edge.
 
 Pass the `version` from `GET /api/source` as well, and the lines and the quote are read in that
 version. Without it they are read in the file on disk.

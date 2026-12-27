@@ -161,9 +161,9 @@ def main() -> None:
     pp.add_argument("--path", required=True, help="Relative file path")
     pp.add_argument("--file-id", required=True, help="File ID")
     pp.add_argument("--line-start", type=int,
-                    help="Required, except on a reply to a comment whose text is gone")
+                    help="Required, except on a reply")
     pp.add_argument("--line-end", type=int,
-                    help="Required, except on a reply to a comment whose text is gone")
+                    help="Required, except on a reply")
     pp.add_argument("--body", required=True, help="Comment body")
     pp.add_argument(
         "--author", default=DEFAULT_AUTHOR,

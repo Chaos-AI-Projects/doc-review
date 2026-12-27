@@ -100,6 +100,14 @@ def _quote_range(
     return None
 
 
+def _span(source: str, block: dict) -> tuple[int, int]:
+    """Where *block* is in *source*."""
+    start = sum(
+        len(line) + 1 for line in source.split("\n")[: block["start_line"] - 1]
+    )
+    return start, start + len(block["raw"])
+
+
 def comment_range(
     source: str, block: dict, quote: str | None = None, occurrence: int | None = None
 ) -> tuple[int, int]:
@@ -108,15 +116,33 @@ def comment_range(
     It is the selected words, or the whole block when nothing was selected or
     the selection cannot be placed.
     """
-    start = sum(
-        len(line) + 1 for line in source.split("\n")[: block["start_line"] - 1]
-    )
-    end = start + len(block["raw"])
+    start, end = _span(source, block)
     if quote:
         found = _quote_range(source, start, end, page_text(block), quote, occurrence)
         if found:
             return found
     return start, end
+
+
+def blocks_range(
+    source: str, first: dict, last: dict,
+    quote_first: str | None = None, quote_last: str | None = None,
+) -> tuple[int, int]:
+    """The range of a comment that runs from the block *first* to the block *last*.
+
+    The quotes are the words selected in those two blocks (DR-36).  The selection
+    goes on after *quote_first*, so that is the last copy in its block, and
+    *quote_last* is the first one in its own.  Without a quote, or with one that
+    cannot be placed, that end is the edge of its block.  What is between the two
+    is never matched: the page can show a diagram there, and not its source.
+    """
+    page = page_text(first)
+    pattern = _quote_pattern(quote_first or "")
+    copies = len(pattern.findall(page)) if pattern else 0
+    return (
+        comment_range(source, first, quote_first, copies - 1)[0],
+        comment_range(source, last, quote_last, 0)[1],
+    )
 
 
 def _words_on_page(page: str) -> list[tuple[str, tuple[int, int]]]:
