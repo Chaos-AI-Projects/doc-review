@@ -195,8 +195,24 @@
 
     function redrawOpenCards() {
         document.querySelectorAll(".block-cards").forEach(function (el) {
-            el.innerHTML = blockCardsHtml(el.getAttribute("data-line"));
+            keepingReplyForm(el, function () {
+                el.innerHTML = blockCardsHtml(el.getAttribute("data-line"));
+            });
         });
+    }
+
+    /* Redraw the cards in `box`, keeping an open reply form and the text in it.
+     * If the comment it answers was just hidden, the form goes to the end. */
+    function keepingReplyForm(box, draw) {
+        var form = box.querySelector(".comment-form");
+        draw();
+        if (!form) return;
+        var parentId = form.querySelector('[name="parent_id"]').value;
+        var button = box.querySelector(
+            '.reply-btn[data-comment-id="' + parentId + '"]'
+        );
+        if (button) button.closest(".comment-card").after(form);
+        else box.appendChild(form);
     }
 
     /* Tint each commented block and put its count in the margin.  view.html
@@ -309,30 +325,24 @@
         );
     }
 
-    /* Draw the section for the switch's new state, keeping an open reply form
-     * and the text in it.  If the comment it answers was just hidden, the form
-     * goes to the end of the section. */
     function redrawDetached() {
-        var form = detachedEl.querySelector(".comment-form");
-        drawDetached(detachedData);
-        if (!form) return;
-        var parentId = form.querySelector('[name="parent_id"]').value;
-        var button = detachedEl.querySelector(
-            '.reply-btn[data-comment-id="' + parentId + '"]'
-        );
-        if (button) button.closest(".comment-card").after(form);
-        else detachedEl.appendChild(form);
+        keepingReplyForm(detachedEl, function () { drawDetached(detachedData); });
     }
     drawDetached(JSON.parse(document.getElementById("detached-data").textContent));
 
-    /* The comment form, answering one detached comment.  It sends no line: the
-     * server gives the reply its parent's anchor. */
+    /* The comment form, answering one comment whose text is gone.  The server
+     * gives the reply its parent's anchor.  A line only says which block to come
+     * back to, so a reply in the detached section sends none. */
     function openReplyForm(button) {
-        var old = detachedEl.querySelector(".comment-form");
+        var cardsBox = button.closest(".block-cards");
+        var old = (cardsBox || detachedEl).querySelector(".comment-form");
         if (old) old.remove();
         var form = formTpl.content.cloneNode(true).querySelector("form");
-        form.querySelector('[name="line_start"]').remove();
-        form.querySelector('[name="line_end"]').remove();
+        ["line_start", "line_end"].forEach(function (name) {
+            var input = form.querySelector('[name="' + name + '"]');
+            if (cardsBox) input.value = cardsBox.getAttribute("data-line");
+            else input.remove();
+        });
         var parent = document.createElement("input");
         parent.type = "hidden";
         parent.name = "parent_id";
@@ -345,7 +355,7 @@
         form.querySelector("textarea").focus();
     }
 
-    detachedEl.addEventListener("click", function (e) {
+    document.addEventListener("click", function (e) {
         var button = e.target.closest(".reply-btn");
         if (button) openReplyForm(button);
     });

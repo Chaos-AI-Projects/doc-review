@@ -803,6 +803,8 @@ mark.comment-quote {
     overflow-wrap: anywhere;
 }
 
+.deleted-after { color: var(--text-muted); font-size: .85rem; margin-bottom: .35rem; }
+
 .reply-badge,
 .edited-badge {
     display: inline-block;

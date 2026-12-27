@@ -124,6 +124,7 @@ assertDeep("quoted comments on the block",
         { quote: null, resolved: 0 },
         { quote: "beta", resolved: 1 },
         { quote: "gamma", resolved: 0, detached: true },
+        { quote: "epsilon", resolved: 0, deleted: true },
         { quote: "delta" },
     ]),
     ["alpha", "beta", "delta"]);

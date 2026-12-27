@@ -88,14 +88,14 @@
     }
 
     /* Quotes a block highlights, of the comments on screen (DR-29 hides the
-     * resolved ones before they get here).  A detached comment's text
-     * is gone from this block, so highlighting a lookalike would claim a
-     * passage it was never about. */
+     * resolved ones before they get here).  The text of a detached comment, or
+     * of one on deleted text, is gone from this block, so highlighting a
+     * lookalike would claim a passage it was never about. */
     function quotesForBlock(comments) {
         var out = [];
         for (var i = 0; i < (comments || []).length; i++) {
             var c = comments[i];
-            if (c.quote && !c.detached) out.push(c.quote);
+            if (c.quote && !c.detached && !c.deleted) out.push(c.quote);
         }
         return out;
     }

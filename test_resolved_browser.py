@@ -16,6 +16,7 @@ import uvicorn
 from fit_check import Browser
 from renderer import render_markdown_blocks
 from server import app, configure
+from test_server import _forget_ranges
 from view_specs import source_row_specs
 
 pytestmark = pytest.mark.skipif(
@@ -119,6 +120,7 @@ def review(site, tmp_path):
     post(9, "gone open")
     resolve(post(3, "other done", path="other.md", quote="lambda"), "other.md")
     post(5, "other open", path="other.md")
+    _forget_ranges(tmp_path / "comments.db")  # so that what is gone detaches
     (tmp_path / "doc.md").write_text(DOC.replace("a block that will be deleted\n", ""))
     return site
 

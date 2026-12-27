@@ -107,24 +107,46 @@ and the browser remembers the choice. A page with nothing resolved has no such b
 comment hides that comment only: an open reply to it stays. The API,
 `comments_cli.py` and `list_comments.py` still list resolved comments.
 
-The interesting part is where a comment goes when the document changes. Every block carries a
-`block_id` derived from its own normalized source plus an occurrence index, and that id is stored
-with the comment. On every read, the comment is looked for in the file as it is on disk now. The
-first rule that answers wins:
+The interesting part is where a comment goes when the document changes. Each comment records what it
+is about as a character range: `range_start` and `range_end` count characters in the text of the
+version it was written on, `base_version`. The range is the selected words, or the whole block when
+nothing was selected or the selection cannot be told from a copy of it. It is written once and never
+moved. On every read, `carry.py` compares that version with the file as it is on disk now, word by
+word. The first rule that answers wins:
 
-1. The block with the same text, by `block_id`.
-2. The one block that contains the comment's `quote`. The quote needs at least 4 words.
-3. The block most similar to `anchor_text`, the source of the block as it was when the comment was
-   written. It must share at least 0.6 of its words, by difflib's ratio, and lead the second-best
-   block by 0.2. A text under 4 words must match every word.
+1. The comment's block is still there, unchanged. The comment is on it, wherever it has moved to. When
+   there are copies of the block, it is the copy with the longest run of the same blocks before it. No
+   other copy in the old version may fit that one as well, or the comment's own copy may be gone.
+2. Words of the range are still there. At least 4 of them have to sit together, or the whole range has
+   to be inside an unchanged run of 4 words. The comment is on the block that holds the most of them.
+   It is **edited** unless the whole range is there in one piece.
+3. A search finds the block. It looks for the same text, then for the one block that contains a
+   `quote` of at least 4 words, then for the block most similar to `anchor_text`, the source of the
+   block as it was. That block must share at least 0.6 of its words, by difflib's ratio, and lead the
+   second-best by 0.2. A text under 4 words must match every word. Unless the text is the same, the
+   comment is **edited**. A block with the same text of 4 words or more does not count, because rule 1
+   could not tell it from another copy.
+4. The text is gone. The comment is on **deleted text**, and its card is drawn on the block that the
+   text used to follow.
+5. The file is empty or gone. The comment is **detached**.
 
-A comment placed by rule 2 or 3 is **edited**. It is on the whole block, and its card has an "edited"
-badge and shows the original text. Commenting on that block answers it.
+Case counts as an edit in rule 2. Markup, punctuation and line breaks do not. A Chinese or Japanese
+character counts as half a word.
 
-A comment that no rule places is **detached**: its text is gone, or two blocks match it about as
-well. It is never put on whatever text is at its old line. It has no `line_start` and no `line_end`,
-and it is listed in a section above the document with the text it was written about. It can be
-answered and resolved there. A reply to a detached comment takes its parent's anchor.
+The card of an edited comment has an "edited" badge and shows the original text. Commenting on its
+block answers it.
+
+The card of a comment on deleted text shows the original text and the last words before it that are
+still there. Its line is the one those words end on, or line 1 when none are left. It is answered with
+the Reply button on the card, because a comment made on that block is about the text that is there now.
+
+A detached comment has no `line_start` and no `line_end`. It is listed in a section above the document
+with the text it was written about, and can be answered and resolved there. A reply to a comment that
+is detached or on deleted text takes its parent's anchor. No comment is ever put on whatever text is at
+its old line.
+
+A comment without a range has only the search in rule 3, and is detached when that finds nothing.
+Rows written before the range columns existed are like this until `backfill_ranges.py` fills them in.
 
 A reply written on the same text as its parent is placed where its parent is, so an edit does not
 take a thread apart. A reply with its own quote of 4 or more words is looked for by that quote.
@@ -135,11 +157,6 @@ is shown on the nearest block above its line, or on the first block when there i
 
 The web view, `GET /api/comments` and `list_comments.py` place comments through the same code.
 Placement is worked out on each read and never written back.
-
-A new comment also records what it is about as a character range: `range_start` and `range_end` count
-characters in the text of the version it was written on, `base_version`. The range is the selected
-words, or the whole block when nothing was selected or the selection cannot be told from a copy of
-it. It is written once and never moved. Placement does not use it yet.
 
 The versions are kept in the `snapshots` table of the comment database. Opening a document saves the
 text that is shown, and its `version` goes back with the comment, so a comment is on the text its
@@ -177,7 +194,7 @@ JavaScript.
 | Route | Body | Purpose |
 | --- | --- | --- |
 | `GET /api/comments?path=<rel>` | — | Comments for a file, placed against the current text and sorted by line, detached ones last. |
-| `POST /api/comments` | JSON | Create a comment or reply. Returns the created comment with `201`. `422` if `parent_id` names no comment, or one on another file or block, and if the lines are missing on anything but a reply to a detached comment. |
+| `POST /api/comments` | JSON | Create a comment or reply. Returns the created comment with `201`. `422` if `parent_id` names no comment, or one on another file or block, and if the lines are missing on anything but a reply to a comment whose text is gone. |
 | `GET /api/source?path=<rel>` | — | Raw source, TOC, file id, version and comments for a file, without rendered blocks. |
 | `GET /api/blame?path=<rel>` | — | Per-line git blame for a tracked file. `404` when untracked, `502` when git does not answer. |
 | `POST /api/render` | JSON | Parse `{"source": "..."}` and return each block's `start_line` and `end_line`. |
@@ -206,11 +223,14 @@ curl 'http://127.0.0.1:28080/api/comments?path=notes/design.md'
 ```
 
 Each entry carries `id`, `file_id`, `file_path`, `line_start`, `line_end`, `author`, `body`,
-`parent_id`, `resolved`, `created_at`, `updated_at`, `edited`, `detached`, and the anchoring fields
+`parent_id`, `resolved`, `created_at`, `updated_at`, `edited`, `deleted`, `deleted_after`, `detached`,
+`range_text`, and the anchoring fields
 `block_id`, `block_offset`, `block_context`, `anchor_commit`, `anchor_text`, `quote`, `base_version`,
 `range_start` and `range_end`. The line
 numbers are where the comment sits in the file as it is on disk now, not where it was written. They
-are `null` when `detached` is true. See [Render and review](#render-and-review).
+are `null` when `detached` is true. `range_text` is the text the comment was written about, and `null`
+when that was not recorded. When `deleted` is true the text is gone, and the line is where it used to
+be, after the words in `deleted_after`. See [Render and review](#render-and-review).
 
 Posting a comment:
 
@@ -224,7 +244,7 @@ curl -X POST http://127.0.0.1:28080/api/comments \
 
 `file_id` comes from `GET /api/source`. Pass `parent_id` to reply to a specific comment; leave it
 out and the server threads the new comment onto whatever its block already carries. A reply to a
-detached comment needs no `line_start` or `line_end`.
+comment that is `detached` or `deleted` needs no `line_start` or `line_end`.
 
 Pass `quote` to anchor the comment to a span inside its block rather than the whole block. The
 web UI fills it from the text selected when the block is clicked, and highlights it on render. On a
@@ -481,6 +501,8 @@ doc-review/
 ├── fit_check.py       # Headless-Chromium deck fit check (DR-13)
 ├── db.py              # SQLite data layer (comments CRUD)
 ├── file_id.py         # File identity derivation (git blob / content hash)
+├── char_range.py      # The character range a new comment is about
+├── carry.py           # Where that range is in a later version of the document
 ├── renderer.py        # Markdown → per-block HTML renderer (markdown-it-py)
 ├── view_specs.py      # Row/TOC/header/slide render specs — shared by the Jinja
 │                      # render and the in-browser Pyodide soft swap
@@ -509,6 +531,8 @@ doc-review/
 │   ├── mermaid_init.js # Mermaid container walk, shared by review and deck
 │   └── quote_mark.js  # Selection-anchored comments: match and highlight a quote
 ├── test_db.py         # Data layer tests
+├── test_carry.py      # Range-carrying tests
+├── test_deleted_browser.py # Answering a comment on deleted text (Chromium)
 ├── test_file_id.py    # File ID derivation tests
 ├── test_renderer.py   # Renderer tests
 ├── test_presentation.py # Marp presentation mode + anchor-parity tests

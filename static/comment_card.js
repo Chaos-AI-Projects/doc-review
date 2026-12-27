@@ -39,15 +39,22 @@
         var html = '<div class="' + cls + '"><div class="comment-meta">';
         if (c.parent_id) html += '<span class="reply-badge">reply</span> ';
         if (c.edited) html += '<span class="edited-badge">edited</span> ';
+        if (c.deleted) html += '<span class="edited-badge">deleted text</span> ';
         html += "<strong>" + escapeHtml(c.author) + "</strong> &middot; ";
-        if (!c.detached) {
+        if (!c.detached && !c.deleted) {
             html += "L" + c.line_start +
                 (c.line_end !== c.line_start ? "-" + c.line_end : "") + " &middot; ";
         }
         html += escapeHtml(c.created_at.slice(0, 16)) +
             (c.resolved ? " &middot; <em>resolved</em>" : "") + "</div>";
-        if (c.edited) {
-            // DR-27: the block was found by its old text, and reads differently now.
+        if (c.deleted) {
+            // DR-33: the card is on the block its text used to follow.
+            html += '<p class="deleted-after">' + (c.deleted_after
+                ? "deleted after: &ldquo;" + escapeHtml(c.deleted_after) + "&rdquo;"
+                : "no text before it is left") + "</p>";
+        }
+        if (c.edited || c.deleted) {
+            // DR-27: the text reads differently now, or is gone.
             html += anchorTextHtml(c.anchor_text);
         }
         if (c.quote) {
@@ -57,8 +64,8 @@
         }
         html += '<div class="comment-body">' + escapeHtml(c.body) + "</div>";
         html += '<div class="comment-actions">';
-        if (c.detached) {
-            // An attached comment is answered by clicking its block.
+        if (c.detached || c.deleted) {
+            // Any other comment is answered by clicking its block.
             html += '<button type="button" class="reply-btn" data-comment-id="' +
                 c.id + '">Reply</button>';
         }

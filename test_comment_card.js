@@ -93,6 +93,25 @@ has("an edited card keeps its line", html, "L5 &middot; ");
 lacks("an unedited card has no badge",
     card.commentCardHtml(comment({ edited: false }), "a.md"), "edited-badge");
 
+function deleted(over) {
+    var c = comment({ deleted: true, deleted_after: "ends <here>", anchor_text: "old <b>" });
+    for (var k in over) c[k] = over[k];
+    return c;
+}
+
+html = card.commentCardHtml(deleted({}), "a.md");
+has("a card on deleted text says so", html, '<span class="edited-badge">deleted text</span>');
+has("it says what the text came after", html,
+    '<p class="deleted-after">deleted after: &ldquo;ends &lt;here&gt;&rdquo;</p>');
+has("it shows the old text", html, '<pre class="anchor-text">old &lt;b&gt;</pre>');
+has("it names no line, which would be another text's", html,
+    "<strong>chaos</strong> &middot; 2026-12-27T01:02<");
+has("it can be answered", html, 'class="reply-btn" data-comment-id="7"');
+has("nothing is left before it",
+    card.commentCardHtml(deleted({ deleted_after: null }), "a.md"),
+    '<p class="deleted-after">no text before it is left</p>');
+lacks("a placed card is not deleted text", card.commentCardHtml(comment({}), "a.md"), "deleted");
+
 // ── The section ──
 
 assert("nothing detached, no section", card.detachedSectionHtml([], "a.md"), "");

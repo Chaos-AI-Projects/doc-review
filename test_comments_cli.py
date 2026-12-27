@@ -255,6 +255,25 @@ class TestCliListDetachedTag:
             "  | ## Old", "  | heading", "  > Old", "  a note",
         ]
 
+    def _deleted(self, **over):
+        return self._comment(**{
+            "deleted": True, "deleted_after": "the last words", "anchor_text": "old", **over,
+        })
+
+    def test_deleted_text_is_tagged_with_where_it_was(self, monkeypatch, capsys):
+        """DR-33: its line is not where the text is, so a bare L5 would mislead."""
+        out = self._render(monkeypatch, capsys, [self._deleted()])
+        assert out.splitlines()[:4] == [
+            "#1 alice [DELETED TEXT] after L5  2026-01-01T00:00",
+            "  deleted after: the last words", "  | old", "  a note",
+        ]
+
+    def test_deleted_text_with_nothing_left_before_it(self, monkeypatch, capsys):
+        out = self._render(monkeypatch, capsys, [self._deleted(deleted_after=None)])
+        assert out.splitlines()[:3] == [
+            "#1 alice [DELETED TEXT]  2026-01-01T00:00", "  | old", "  a note",
+        ]
+
     def test_a_placed_comment_does_not_print_its_block(self, monkeypatch, capsys):
         out = self._render(
             monkeypatch, capsys, [self._comment(anchor_text="the block")],
@@ -312,18 +331,17 @@ class TestCliListDetachedTag:
             "  a note",
         ]
 
-    def test_a_comment_the_server_detached_is_tagged_end_to_end(
+    def test_a_comment_on_deleted_text_is_tagged_end_to_end(
         self, server_url, source_dir
     ):
         """The flag has to survive the API → CLI hop, not just the formatter.
 
         The rows above are hand-made dicts, so they prove the rendering and
-        nothing about whether a real `detached` ever reaches it.  Here the
-        *server* decides: a comment is anchored to a paragraph, the paragraph
-        is then rewritten out of the file, and its stored `block_id` matches
-        nothing.
+        nothing about whether a real `deleted` ever reaches it.  Here the
+        *server* decides: a comment is anchored to a paragraph, and the
+        paragraph is then rewritten out of the file.
 
-        A reply is posted as well, because the claim that a reply detaches
+        A reply is posted as well, because the claim that a reply is placed
         like a root is what makes gating the tag on ``not parent_id`` a real
         defect rather than an equivalent mutant — so it is measured against
         the server, not assumed.
@@ -360,11 +378,11 @@ class TestCliListDetachedTag:
             cwd=str(Path(__file__).parent),
         )
         assert result.returncode == 0, result.stderr
-        # Guard against a vacuous pass: if the server stopped detaching these
+        # Guard against a vacuous pass: if the server stopped flagging these
         # comments the rendering assertions below would be checking nothing.
         by_id = {c["id"]: c for c in json.loads(result.stdout)}
-        assert by_id[root_id]["detached"] is True
-        assert by_id[reply_id]["detached"] is True
+        assert by_id[root_id]["deleted"] is True
+        assert by_id[reply_id]["deleted"] is True
         assert by_id[reply_id]["parent_id"] == root_id
 
         result = subprocess.run(
@@ -378,12 +396,11 @@ class TestCliListDetachedTag:
             line.split()[0]: line
             for line in result.stdout.splitlines() if line.startswith("#")
         }
-        assert "[DETACHED]" in headers[f"#{root_id}"]
-        assert "[DETACHED]" in headers[f"#{reply_id}"]
+        assert "[DELETED TEXT]" in headers[f"#{root_id}"]
+        assert "[DELETED TEXT]" in headers[f"#{reply_id}"]
         assert "(reply)" in headers[f"#{reply_id}"]
 
-        # The listing gives no line for a detached comment, so a reply to one
-        # is posted without a line (DR-26).
+        # No line holds the text, so a reply is posted without one (DR-26).
         result = subprocess.run(
             [sys.executable, "comments_cli.py", "--base-url", server_url,
              "post", "--path", "test.md", "--file-id", fid,
@@ -392,3 +409,13 @@ class TestCliListDetachedTag:
             cwd=str(Path(__file__).parent),
         )
         assert result.returncode == 0, result.stderr
+
+
+def test_the_help_says_when_a_line_is_not_needed():
+    """Both line options are optional, and only this text says for what."""
+    out = subprocess.run(
+        [sys.executable, "comments_cli.py", "post", "--help"],
+        capture_output=True, text=True, check=True, cwd=Path(__file__).parent,
+    ).stdout
+    says = "Required, except on a reply to a comment whose text is gone"
+    assert " ".join(out.split()).count(says) == 2

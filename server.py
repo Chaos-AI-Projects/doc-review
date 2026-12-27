@@ -10,12 +10,14 @@ import argparse
 import difflib
 import functools
 import hashlib
+import itertools
 import json
 import math
 import os
 import re
 import subprocess
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import quote
 
 from fastapi import FastAPI, Form, HTTPException, Query, Request
@@ -31,6 +33,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from markupsafe import Markup
 
+from carry import MIN_RUN, carry, weight
 from char_range import comment_range
 from db import (
     create_comment,
@@ -524,7 +527,7 @@ def _may_be_content_id_of(file_id: str | None, target: Path) -> bool:
     cannot act on it, which is what #470/#472 took off this field.
 
     It is the same answer its neighbours already give for the same file:
-    ``_new_comment_anchor()`` and ``_finder_for()`` both fall
+    ``_new_comment_anchor()`` and ``_placer_for()`` both fall
     back to "no placement to compare against" rather than to a refusal.  Kept
     out of ``derive_file_id()`` on purpose: an identity function that invents an
     id for a file it cannot read would hand a wrong one to the callers that
@@ -610,11 +613,12 @@ def _parent_for_new_comment(
     placed by its line, which is often this very block.
 
     And "another block" has to mean the block the parent is *displayed* on, not
-    the id it was stored with, so the parent is put through ``_BlockFinder``: a
+    the id it was stored with, so the parent is put through ``_Placer``: a
     copy of a repeated block keeps its text and changes its number, and an
     edited block changes its id altogether.  A *detached* parent is displayed on
     no block at all (DR-26), so it is never on another one, and the reply joins
-    it in the detached section (``_new_comment_anchor()``).
+    it in the detached section (``_new_comment_anchor()``).  So is a parent whose
+    text was deleted: the block it is drawn on is not the one it is about (DR-33).
 
     The file check runs before the block check, and for a parent both would
     refuse that order decides which of the two the caller is told (#503 item 2).
@@ -628,7 +632,7 @@ def _parent_for_new_comment(
     (Only a parent carrying a stored ``block_id`` is resolved at all.  That is
     the rule above — a row with none is in no block rather than another one —
     kept here as a fast path as well, since it saves reading and rendering the
-    file on every explicit-parent create; ``_BlockFinder.find()`` names no block
+    file on every explicit-parent create; ``_Placer.place()`` names no block
     for such a row anyway, so the two cannot disagree.)
     """
     if explicit:
@@ -647,7 +651,7 @@ def _parent_for_new_comment(
                 detail=f"parent_id {explicit} names a comment on another file",
             )
         if block_id and parent["block_id"]:
-            rendered_on, _ = _finder_for(conn, target).find(parent)
+            rendered_on = _placer_for(conn, target).place(parent).block
             if rendered_on is not None and rendered_on["block_id"] != block_id:
                 raise HTTPException(
                     status_code=422,
@@ -658,11 +662,12 @@ def _parent_for_new_comment(
         return None
     # By the block each comment is displayed on, not the id it was stored with:
     # clicking the block is how the reader answers what is shown there, and that
-    # includes a comment written before the block was edited (DR-27).
-    finder = _finder_for(conn, target)
+    # includes a comment written before the block was edited (DR-27).  It does not
+    # include one on deleted text, which is about no block that is still there.
+    placer = _placer_for(conn, target)
     in_block = []
     for comment in _comments_on_file(conn, path, target):
-        block, _ = finder.find(comment)
+        block = placer.place(comment).block
         if block is not None and block["block_id"] == block_id:
             in_block.append(comment)
     # `id` breaks a tie between two comments of the same microsecond.
@@ -742,10 +747,10 @@ def _digest_of(row: dict) -> str | None:
 
 
 class _BlockFinder:
-    """Finds the block of one document that a stored comment is about.
+    """Searches one document for the block a stored comment was written on.
 
-    Every read surface and the create route ask this, so they cannot disagree
-    about where a comment is (#473 item 3).  *comment_by_id* answers for the
+    It has the text of that block and no more, which is all that a comment
+    without a range recorded (DR-22).  *comment_by_id* answers for the
     comments a reply hangs under, and gives ``None`` for an id it does not know.
     """
 
@@ -864,15 +869,160 @@ class _BlockFinder:
         return self._blocks[scores.index(best)]
 
 
-def _finder_for(conn, target: Path) -> _BlockFinder:
-    """A finder over *target* as it is on disk; an unreadable file has no blocks."""
+class _Place(NamedTuple):
+    """Where a comment is in a document; with no arguments, nowhere in it."""
+
+    # The block that holds what the comment is about.
+    block: dict | None = None
+    # That text no longer reads as it did.
+    edited: bool = False
+    # That text is gone, and this is the character where it used to be.
+    deleted_at: int | None = None
+    # The last words before it that are still there.
+    deleted_after: str = ""
+
+
+def _starts_of(source: str, blocks: list[dict]) -> list[int]:
+    """The character of *source* that each of its *blocks* starts at."""
+    starts = [0]
+    for line in source.split("\n"):
+        starts.append(starts[-1] + len(line) + 1)
+    return [starts[block["start_line"] - 1] for block in blocks]
+
+
+@functools.lru_cache(maxsize=64)
+def _outline(source: str, target: Path) -> tuple[list[str], list[int]]:
+    """The digest and the start of each block of *source*."""
+    blocks = _anchor_blocks(source, target)
+    return [_digest_of(b) for b in blocks], _starts_of(source, blocks)
+
+
+def _lead(old: list[str], i: int, new: list[str], j: int) -> int:
+    """How many blocks right before ``old[i]`` are also right before ``new[j]``.
+
+    The start of the document counts as a block that is in both.
+    """
+    pairs = zip([None, *old[:i]][::-1], [None, *new[:j]][::-1])
+    return sum(1 for _ in itertools.takewhile(lambda pair: pair[0] == pair[1], pairs))
+
+
+def _only_best(candidates: list[int], score) -> int | None:
+    """The candidate that scores highest, None when several do or there is none."""
+    scores = [score(candidate) for candidate in candidates]
+    best = max(scores, default=None)
+    return candidates[scores.index(best)] if scores.count(best) == 1 else None
+
+
+class _Placer(_BlockFinder):
+    """Places stored comments in the document *target* as *source* has it now.
+
+    Every read surface and the create route ask this, so they cannot disagree
+    about where a comment is (#473 item 3).
+    """
+
+    def __init__(self, conn, target: Path, source: str, blocks: list[dict], comment_by_id):
+        super().__init__(blocks, comment_by_id)
+        self._target = target
+        self._source = source
+        self._snapshot = functools.cache(functools.partial(get_snapshot, conn))
+
+    def place(self, comment: dict) -> _Place:
+        """Where *comment* is now; the first rule that answers wins (DR-30).
+
+        1. Its block is still there, unchanged.  This follows a block that moved.
+           What leads up to it tells it from a copy of it.
+        2. The diff carries its range to words that are still there.
+        3. ``find()``'s search.  The diff cannot see text that moved and was
+           reworded, nor tell where a text under MIN_RUN words is.
+        4. The text is gone, and the place is where it used to be.
+        5. Nowhere: the file is empty or gone.
+
+        A row with no range, or whose version is not kept, has only ``find()``.
+        """
+        if not comment.get("block_id"):
+            return _Place()
+        comment = self._searched_for(comment)
+        base = self._base_of(comment)
+        if base is None:
+            return _Place(*self.find(comment))
+        block = self._same_copy(base, comment)
+        if block is not None:
+            return _Place(block)
+        if not self._source.strip():
+            return _Place()
+        carried = carry(base, self._source, comment["range_start"], comment["range_end"])
+        block = self._holding(carried.pieces)
+        if block is not None:
+            return _Place(block, edited=not carried.whole)
+        block, edited = self.find(comment)
+        # The diff would have found a longer text that is still there unchanged.
+        # So this may be another copy of a text that is gone.
+        if block is not None and (edited or weight(block["raw"]) < MIN_RUN):
+            return _Place(block, edited)
+        if carried.after is None:
+            return _Place(deleted_at=0)
+        start, end = carried.after
+        return _Place(
+            deleted_at=end, deleted_after=" ".join(self._source[start:end].split())
+        )
+
+    def _same_copy(self, base: str, comment: dict) -> dict | None:
+        """The block that *comment*'s block of *base* is now, if it is unchanged.
+
+        Two copies are the same one when each has more of the other's lead than
+        any other copy has.  Asking both ways keeps a comment whose copy is gone
+        off the copy that is left.
+        """
+        digest = _digest_of(comment)
+        old, starts = _outline(base, self._target)
+        new = [_digest_of(block) for block in self._blocks]
+        olds = [i for i, d in enumerate(old) if d == digest]
+        news = [j for j, d in enumerate(new) if d == digest]
+        his = max((i for i in olds if starts[i] <= comment["range_start"]), default=None)
+        if his is None:
+            return None
+        now = _only_best(news, lambda j: _lead(old, his, new, j))
+        if now is None or _only_best(olds, lambda i: _lead(old, i, new, now)) != his:
+            return None
+        return self._blocks[now]
+
+    def range_text(self, comment: dict) -> str | None:
+        """The text *comment* was written about, None when it has no range."""
+        base = self._base_of(comment)
+        if base is None:
+            return None
+        return base[comment["range_start"]:comment["range_end"]]
+
+    def _base_of(self, comment: dict) -> str | None:
+        """The version of the document that *comment*'s range counts in."""
+        version = comment.get("base_version")
+        return self._snapshot(version) if version else None
+
+    @functools.cached_property
+    def _block_spans(self) -> list[tuple[int, int]]:
+        starts = _starts_of(self._source, self._blocks)
+        return [(at, at + len(b["raw"])) for at, b in zip(starts, self._blocks)]
+
+    def _holding(self, pieces: list[tuple[int, int]]) -> dict | None:
+        """The block with the most words of *pieces*, the first of equals."""
+        # The slice is empty for a piece that is not in the block.
+        words = [
+            sum(weight(self._source[max(start, s):min(end, e)]) for s, e in pieces)
+            for start, end in self._block_spans
+        ]
+        most = max(words)
+        return self._blocks[words.index(most)] if most else None
+
+
+def _placer_for(conn, target: Path) -> _Placer:
+    """A placer for *target* as it is on disk; an unreadable file has no blocks."""
     try:
         source = target.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        blocks = []
+        source, blocks = "", []
     else:
         blocks = _anchor_blocks(source, target)
-    return _BlockFinder(blocks, functools.partial(get_comment, conn))
+    return _Placer(conn, target, source, blocks, functools.partial(get_comment, conn))
 
 
 def _new_comment_anchor(
@@ -894,10 +1044,10 @@ def _new_comment_anchor(
     was opened.  With no version, or one no longer kept, that is the file on
     disk.  The thread is the one on the block that shows the comment now.
 
-    A reply to a detached comment takes its parent's anchor (DR-26).  The two
-    are about the same lost text, so they have to be placed together from then
-    on, and a line given with such a reply has nothing to say about it.  Every
-    other comment needs its lines.
+    A reply to a comment that is detached, or on deleted text, takes its parent's
+    anchor (DR-26).  The two are about the same lost text, so they have to be
+    placed together from then on, and a line given with such a reply has nothing
+    to say about it.  Every other comment needs its lines.
     """
     try:
         on_disk = target.read_text(encoding="utf-8", errors="replace")
@@ -915,9 +1065,9 @@ def _new_comment_anchor(
     if shown_on:
         anchor["base_version"] = save_snapshot(conn, base)
         if base != on_disk:
-            block, _ = _finder_for(conn, target).find(
+            block = _placer_for(conn, target).place(
                 {"id": None, "quote": selected, **anchor}
-            )
+            ).block
             shown_on = block and block["block_id"]
     thread_on = _parent_for_new_comment(
         conn,
@@ -928,7 +1078,7 @@ def _new_comment_anchor(
     )
     if parent_id:
         parent = get_comment(conn, thread_on)
-        if parent["block_id"] and _finder_for(conn, target).find(parent)[0] is None:
+        if parent["block_id"] and _placer_for(conn, target).place(parent).block is None:
             return {
                 "parent_id": thread_on,
                 **{column: parent[column] for column in (
@@ -941,7 +1091,7 @@ def _new_comment_anchor(
         raise HTTPException(
             status_code=422,
             detail="line_start and line_end are required, "
-            "except on a reply to a detached comment",
+            "except on a reply to a comment whose text is gone",
         )
     return {
         "parent_id": thread_on,
@@ -953,16 +1103,18 @@ def _new_comment_anchor(
 
 
 def _resolve_comment_blocks(
-    comments: list[dict], blocks: list[dict], total_lines: int
+    conn, target: Path, source: str, comments: list[dict], blocks: list[dict]
 ) -> dict[int, int | None]:
     """Place each comment in the document, and say on which block (by start line).
 
     Placement is written onto the comment dicts and never to the database, so
     each read starts from what was recorded when the comment was written.
 
-    - ``_BlockFinder`` names the block.  A comment on unchanged text keeps its
-      place inside the block.  One on edited text is on the whole block, because
-      a line offset into the old wording says nothing about the new one.
+    - ``_Placer`` names the block.  A comment on an unchanged block keeps its
+      place inside it.  On an edited one it is on the whole block, because a
+      line offset into the old wording says nothing about the new one.
+    - A comment whose text is gone is ``deleted`` (DR-33).  Its line is where the
+      text used to be, after the words ``deleted_after``.
     - A comment it finds no block for is *detached*.  It is never dropped, and
       never put on whatever text now sits at its line (DR-26).  It comes back
       with no lines and no block (``None`` here), and its ``anchor_text`` is what
@@ -970,13 +1122,23 @@ def _resolve_comment_blocks(
     - A row with no ``block_id`` keeps its stored line.  It is not given an id:
       nothing says that the text at that line is still what it was about.
     """
-    finder = _BlockFinder(blocks, {c["id"]: dict(c) for c in comments}.get)
+    placer = _Placer(
+        conn, target, source, blocks, {c["id"]: dict(c) for c in comments}.get
+    )
+    total_lines = len(source.splitlines())
     group_of: dict[int, int | None] = {}
 
     for c in comments:
-        block, c["edited"] = finder.find(c)
-        c["detached"] = block is None and bool(c.get("block_id"))
-        if c["detached"]:
+        block, c["edited"], deleted_at, after = placer.place(c)
+        c["deleted"] = deleted_at is not None
+        c["deleted_after"] = after or None
+        c["range_text"] = placer.range_text(c)
+        c["detached"] = bool(c.get("block_id")) and block is None and not c["deleted"]
+        if c["deleted"]:
+            line = source.count("\n", 0, deleted_at) + 1
+            c["line_start"] = c["line_end"] = line
+            group_of[c["id"]] = _nearest_block_start(blocks, line)
+        elif c["detached"]:
             c["line_start"] = c["line_end"] = None
             group_of[c["id"]] = None
         elif block is None:
@@ -992,7 +1154,7 @@ def _resolve_comment_blocks(
             c["line_end"] = max(c["line_start"], min(c["line_end"], total_lines))
         else:
             group_of[c["id"]] = block["start_line"]
-            if c["edited"]:
+            if _digest_of(block) != _digest_of(c):
                 c["line_start"], c["line_end"] = block["start_line"], block["end_line"]
                 continue
             # A row written before the offset existed has none to place by, and
@@ -1027,7 +1189,7 @@ def _comments_on_file(conn, path: str, file_path: Path) -> list[dict]:
 
 
 def _placed_comments(
-    conn, path: str, file_path: Path, blocks: list[dict], total_lines: int
+    conn, path: str, file_path: Path, source: str, blocks: list[dict]
 ) -> tuple[list[dict], dict[int, int | None]]:
     """Load *path*'s comments and place them against the current render.
 
@@ -1050,7 +1212,7 @@ def _placed_comments(
     detached comment has neither: its lines and its block are ``None``.
     """
     comments = _comments_on_file(conn, path, file_path)
-    return comments, _resolve_comment_blocks(comments, blocks, total_lines)
+    return comments, _resolve_comment_blocks(conn, file_path, source, comments, blocks)
 
 
 # ── Routes ──────────────────────────────────────────────────────────────
@@ -1096,9 +1258,7 @@ def build_view_payload(path: str) -> dict:
     conn = _conn()
     try:
         version = save_snapshot(conn, source)
-        comments, group_of = _placed_comments(
-            conn, path, file_path, blocks, len(source.splitlines())
-        )
+        comments, group_of = _placed_comments(conn, path, file_path, source, blocks)
 
         # Order each block's comments as threads (#465 Phase 2): a root,
         # then the replies chained onto it, then the next root.  A reply is
@@ -1320,11 +1480,7 @@ async def api_get_comments(path: str = Query(...)):
     conn = _conn()
     try:
         comments, _ = _placed_comments(
-            conn,
-            path,
-            file_path,
-            _anchor_blocks(source, file_path),
-            len(source.splitlines()),
+            conn, path, file_path, source, _anchor_blocks(source, file_path)
         )
         # Sorted by the *placed* line, so the listing reads in the order the
         # reader will meet the comments in the file.

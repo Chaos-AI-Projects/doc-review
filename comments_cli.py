@@ -13,7 +13,8 @@ Usage:
         --line-start 1 --line-end 1 --body "Comment text" \
         [--author NAME] [--parent-id ID]
     # --author defaults to "overlord"; pass it to sign as someone else.
-    # A reply to a comment listed as [DETACHED] takes no --line-start/--line-end.
+    # A reply to a comment listed as [DETACHED] or [DELETED TEXT] takes no
+    # --line-start/--line-end.
 
 Talks to the HTTP API (GET/POST /api/comments), not the DB directly.
 """
@@ -75,8 +76,13 @@ def cmd_list(args: argparse.Namespace) -> None:
             # (DR-26).  So the text itself is printed below, in place of a
             # line an agent could look up.
             detached = c.get("detached")
+            # Deleted text has a line when text it used to follow is left (DR-33).
+            deleted = c.get("deleted")
+            after = c.get("deleted_after")
             if detached:
                 loc = "[DETACHED]"
+            elif deleted:
+                loc = "[DELETED TEXT]" + (f" after L{c['line_start']}" if after else "")
             else:
                 loc = f"L{c['line_start']}"
                 if c["line_end"] != c["line_start"]:
@@ -89,7 +95,9 @@ def cmd_list(args: argparse.Namespace) -> None:
             reply = " (reply)" if c.get("parent_id") else ""
             print(f"#{c['id']} {c['author']} {loc}{edited_tag}{resolved}{reply}  "
                   f"{c['created_at'][:16]}")
-            if (detached or edited) and c.get("anchor_text"):
+            if after:
+                print(f"  deleted after: {after}")
+            if (detached or deleted or edited) and c.get("anchor_text"):
                 for line in c["anchor_text"].split("\n"):
                     print(f"  | {line}")
             # The span the reviewer selected (DR-7). Without it an agent
@@ -153,9 +161,9 @@ def main() -> None:
     pp.add_argument("--path", required=True, help="Relative file path")
     pp.add_argument("--file-id", required=True, help="File ID")
     pp.add_argument("--line-start", type=int,
-                    help="Required, except on a reply to a detached comment")
+                    help="Required, except on a reply to a comment whose text is gone")
     pp.add_argument("--line-end", type=int,
-                    help="Required, except on a reply to a detached comment")
+                    help="Required, except on a reply to a comment whose text is gone")
     pp.add_argument("--body", required=True, help="Comment body")
     pp.add_argument(
         "--author", default=DEFAULT_AUTHOR,

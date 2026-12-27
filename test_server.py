@@ -932,11 +932,13 @@ class TestCommentsSurviveFileEdit:
         resp = client.get("/view?path=test.md")
         assert resp.status_code == 200
 
-        detached_match = re.search(
-            r'id="detached-data"[^>]*>(.*?)</script>', resp.text, re.DOTALL
+        data_match = re.search(
+            r'id="comments-data"[^>]*>(.*?)</script>', resp.text, re.DOTALL
         )
-        assert detached_match, "Expected detached-data script tag"
-        all_bodies = [c["body"] for c in json.loads(detached_match.group(1))]
+        assert data_match, "Expected comments-data script tag"
+        all_bodies = [
+            c["body"] for group in json.loads(data_match.group(1)).values() for c in group
+        ]
         assert "Survives edits" in all_bodies, \
             "Comment must survive a file edit (path-based lookup)"
 
@@ -4126,6 +4128,20 @@ def anchored(tmp_path):
     }
 
 
+def _forget_ranges(db_path):
+    """Make every row like one from before DR-31.
+
+    A comment with a range is drawn where its text was deleted.  Without one it
+    is detached, which is what tests of the detached section need.
+    """
+    import sqlite3
+
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("UPDATE comments SET base_version = NULL, "
+                     "range_start = NULL, range_end = NULL")
+    conn.close()
+
+
 def _payload_comments(payload):
     attached = [c for group in payload["comments_by_block"].values() for c in group]
     return attached + payload["detached_comments"]
@@ -4210,6 +4226,7 @@ class TestBlockIdResolution:
         from server import build_view_payload
 
         created = _post_json_comment(anchored["client"], line_start=5)
+        _forget_ranges(anchored["db"])
         anchored["doc"].write_text("# Title\n\nfirst paragraph\n\nlast paragraph\n")
         payload = build_view_payload("doc.md")
         comment = _find(payload, created["id"])
@@ -4221,6 +4238,7 @@ class TestBlockIdResolution:
         from server import build_view_payload
 
         created = _post_json_comment(anchored["client"], line_start=5)
+        _forget_ranges(anchored["db"])
         anchored["doc"].write_text("# Title\n\nfirst paragraph\n\nnew text\n")
         payload = build_view_payload("doc.md")
         assert payload["comments_by_block"] == {}
@@ -4278,6 +4296,7 @@ class TestBlockIdResolution:
         from server import build_view_payload
 
         created = _post_json_comment(anchored["client"], line_start=5, line_end=7)
+        _forget_ranges(anchored["db"])
         anchored["doc"].write_text("# Title\n\nfirst paragraph\n\nreplaced text\n")
         [api] = anchored["client"].get("/api/comments?path=doc.md").json()
         for comment in (_find(build_view_payload("doc.md"), created["id"]), api):
@@ -5849,6 +5868,7 @@ class TestCrossBlockOrCrossFileExplicitParent:
 
         client = anchored["client"]
         root = _post_json_comment(client, line_start=5, line_end=7, body="a real root")
+        _forget_ranges(anchored["db"])
         anchored["doc"].write_text(
             "# Title\n\nfirst paragraph\n\ntarget paragraph, revised\n\nlast paragraph\n"
         )
@@ -5873,6 +5893,7 @@ class TestCrossBlockOrCrossFileExplicitParent:
         """The listing gives a detached comment no line, so none can be sent."""
         client = anchored["client"]
         root = _post_json_comment(client, line_start=5, body="a real root")
+        _forget_ranges(anchored["db"])
         anchored["doc"].write_text("# Title\n")
         resp = client.post("/api/comments", json={
             "file_id": "fid", "path": "doc.md", "body": "r", "parent_id": root["id"],
@@ -5902,7 +5923,10 @@ class TestCrossBlockOrCrossFileExplicitParent:
                 client.post("/comment", data=form, follow_redirects=False),
             ):
                 assert resp.status_code == 422, resp.text
-                assert "line_start and line_end are required" in resp.json()["detail"]
+                assert resp.json()["detail"] == (
+                    "line_start and line_end are required, "
+                    "except on a reply to a comment whose text is gone"
+                )
         assert len(client.get("/api/comments?path=doc.md").json()) == 1
 
     def test_a_reply_to_an_attached_parent_keeps_its_own_anchor(self, anchored):
@@ -7576,12 +7600,16 @@ class TestDuplicateBlockDisambiguation:
         and it is confined to duplicates: a block whose text is unique in the
         document is matched on its digest alone, so no edit to its neighbours
         can move it (see the test below).
+
+        Only a row with no range pays this now: the diff follows any other
+        comment to its own copy (DR-33).
         """
         from server import build_view_payload
 
         first = _post_json_comment(
             dup_git["client"], line_start=5, body="on the copy after alpha"
         )
+        _forget_ranges(dup_git["dir"] / "comments.db")
         _commit_edit(
             dup_git,
             "# Title\n\ndup para\n\nalpha, reworded\n\ndup para\n\nbeta\n\n"
@@ -7772,12 +7800,12 @@ class TestReadSurfacesAgree:
         )
         assert api_line == view_line
 
-    def test_api_reports_detached_when_the_text_is_gone(
+    def test_api_reports_deleted_when_the_text_is_gone(
         self, git_client, git_source_dir
     ):
         """A lost anchor must be visible to the API reader, not just the view.
 
-        Without ``detached`` the endpoint hands back a line number that looks
+        Without ``deleted`` the endpoint hands back a line number that looks
         exactly as trustworthy as a resolved one while naming unrelated text.
         """
         created = _post_json_comment(git_client, line_start=5, body="on para two")
@@ -7785,7 +7813,8 @@ class TestReadSurfacesAgree:
             "# Title\n\npara one\n\npara three\n"  # 'para two' deleted outright
         )
 
-        assert self._api(git_client, created["id"])["detached"] is True
+        comment = self._api(git_client, created["id"])
+        assert (comment["deleted"], comment["detached"]) == (True, False)
 
     def test_the_listing_is_ordered_by_where_the_comments_now_are(
         self, git_client, git_source_dir
@@ -8845,7 +8874,7 @@ class TestAnchorTextOnCreate:
         })
         (Path(source_dir) / "test.md").write_text("# Title\n\nAll new.\n")
         [comment] = client.get("/api/comments?path=test.md").json()
-        assert comment["detached"] is True
+        assert comment["deleted"] is True
         assert comment["anchor_text"] == self.PARAGRAPH
 
     def test_a_line_in_no_block_has_no_anchor_text(self, client, source_dir):
@@ -8863,6 +8892,7 @@ class TestDetachedSection:
     def detached(self, anchored):
         _post_json_comment(anchored["client"], line_start=5, body="about the target")
         _post_json_comment(anchored["client"], line_start=3, body="about the first")
+        _forget_ranges(anchored["db"])
         anchored["doc"].write_text("# Title\n\nfirst paragraph\n\nnew text\n")
         return anchored["client"]
 
@@ -8906,10 +8936,10 @@ class TestDetachedSection:
         """No JS test drives app.js, so what the form sends is pinned here."""
         app_js = detached.get("/static/app.js").text
         form = app_js[app_js.index("function openReplyForm("):]
-        form = form[:form.index("detachedEl.addEventListener(")]
+        form = form[:form.index("document.addEventListener(")]
         assert 'formTpl.content.cloneNode(true).querySelector("form")' in form
-        assert """'[name="line_start"]').remove()""" in form
-        assert """'[name="line_end"]').remove()""" in form
+        assert '["line_start", "line_end"].forEach(' in form
+        assert "else input.remove();" in form
         assert 'parent.name = "parent_id";' in form
         assert 'parent.value = button.getAttribute("data-comment-id");' in form
 
@@ -9258,11 +9288,11 @@ class TestReplyFollowsItsParent:
         self._post(thread["client"], 5, "done", parent_id=reply["id"])
         assert self._placed(thread["client"]) == {"5": [*self.THREAD, ("done", 1)]}
 
-    def test_a_reply_to_a_detached_parent_returns_with_it(self, thread):
+    def test_a_reply_to_a_comment_on_deleted_text_returns_with_it(self, thread):
         thread["doc"].write_text("# Title\n")
         self._post(thread["client"], 1, "where did it go", parent_id=thread["root"]["id"])
         whole = [*self.THREAD, ("where did it go", 1)]
-        assert self._placed(thread["client"]) == {"detached": whole}
+        assert self._placed(thread["client"]) == {"1": whole}
         thread["doc"].write_text(self.SPLIT)
         assert self._placed(thread["client"]) == {"5": whole}
 
@@ -9419,7 +9449,7 @@ class TestCharacterRange:
         c = self._post(client, 3, version=version)
         assert c["parent_id"] is None
         assert self._range(c)[1] == "the cat and the **dog**"
-        assert client.get("/api/comments?path=test.md").json()[-1]["detached"] is True
+        assert client.get("/api/comments?path=test.md").json()[0]["deleted"] is True
 
     @pytest.mark.parametrize("version", [None, "", "0" * 64])
     def test_without_a_kept_version_it_is_the_file_on_disk(self, client, version):
@@ -9456,3 +9486,260 @@ class TestCharacterRange:
         monkeypatch.setattr(server, "_git_head_if_clean", lambda target: None)
         c = self._post(client, 3)
         assert (c["line_start"], c["base_version"]) == (3, None)
+
+
+class TestPlacedByRange:
+    """DR-33: a comment is carried to where its own text is now."""
+
+    INTRO = "The opening paragraph says what this is."
+    TEXT = "The server keeps one copy of every version it has shown."
+    NEXT = "The closing paragraph says what comes after that."
+    DOC = f"# The title of it all\n\n{INTRO}\n\n{TEXT}\n\n{NEXT}\n"
+
+    @pytest.fixture(autouse=True)
+    def _doc(self, anchored):
+        self.client, self.doc, self.db = anchored["client"], anchored["doc"], anchored["db"]
+        self.doc.write_text(self.DOC)
+
+    def _post(self, line=5, status=201, **over):
+        resp = self.client.post("/api/comments", json={
+            "file_id": "f", "path": "doc.md", "line_start": line, "line_end": line,
+            "body": "b", **over,
+        })
+        assert resp.status_code == status, resp.text
+        return resp.json()
+
+    def _listed(self, text):
+        self.doc.write_text(text)
+        return self.client.get("/api/comments?path=doc.md").json()
+
+    def _placed(self, text):
+        """``(state, lines)`` of the only comment, now that the file is *text*."""
+        [c] = self._listed(text)
+        states = [s for s in ("edited", "deleted", "detached") if c[s]]
+        assert len(states) <= 1
+        return (states or ["attached"])[0], (c["line_start"], c["line_end"])
+
+    def _groups(self):
+        payload = self.client.get("/api/source?path=doc.md").json()
+        return {
+            line: [(c["id"], c["depth"]) for c in group]
+            for line, group in payload["comments_by_block"].items()
+        }
+
+    # -- rule 1 --
+
+    def test_a_block_that_moved_is_followed(self):
+        self._post()
+        assert self._placed(
+            f"# The title of it all\n\n{self.INTRO}\n\n{self.NEXT}\n\n{self.TEXT}\n"
+        ) == ("attached", (7, 7))
+
+    # -- rule 2 --
+
+    def test_a_selection_in_an_edited_block_is_still_attached(self):
+        """What he commented on reads as it did.  The card is on the whole block."""
+        self._post(quote="one copy of every version")
+        edited = "Today the server\nkeeps one copy of every version, for a while."
+        assert self._placed(self.DOC.replace(self.TEXT, edited)) == ("attached", (5, 6))
+
+    def test_part_of_the_range_is_edited(self):
+        self._post()
+        edited = "The server keeps one copy, and he can ask for it."
+        assert self._placed(self.DOC.replace(self.TEXT, edited)) == ("edited", (5, 5))
+
+    def test_the_card_is_on_the_block_with_the_most_of_it(self):
+        self._post()
+        split = "The server keeps one\n\ncopy of every version it has shown."
+        assert self._placed(self.DOC.replace(self.TEXT, split)) == ("attached", (7, 7))
+        split = "The server keeps one copy of every\n\nversion it has shown."
+        assert self._placed(self.DOC.replace(self.TEXT, split)) == ("attached", (5, 5))
+
+    def test_equal_halves_go_to_the_first(self):
+        """Losing one character at either end of a block costs only the first a word."""
+        self.doc.write_text(self.DOC.replace(self.TEXT, "a b c d eee f g hhh"))
+        self._post()
+        assert self._placed(self.DOC.replace(self.TEXT, "a b c d\n\neee f g hhh")) == (
+            "attached", (5, 5))
+
+    def test_common_words_are_not_a_place(self):
+        """Every sentence has a "the" and a "that"; none of them is his."""
+        self._post()
+        state, _ = self._placed(self.DOC.replace(
+            self.TEXT, "Nobody has shown that the one version of it was wrong."))
+        assert state == "deleted"
+
+    def test_a_comment_on_a_copy_stays_on_its_own(self):
+        doc = f"{self.TEXT}\n\n{self.INTRO}\n\n{self.TEXT}\n\n{self.NEXT}\n"
+        self.doc.write_text(doc)
+        self._post(line=5)
+        reworded = self.TEXT.replace("shown", "sent")
+        assert self._placed(f"{self.TEXT}\n\n{self.INTRO}\n\n{reworded}\n") == (
+            "edited", (5, 5))
+        # His copy is gone.  The other one is not what he commented on.
+        [c] = self._listed(f"{self.TEXT}\n\n{self.INTRO}\n\n{self.NEXT}\n")
+        assert (c["deleted"], c["deleted_after"]) == (
+            True, "shown. " + self.INTRO[:-1])
+
+    def test_a_copy_that_moved_with_its_section(self):
+        """The diff cannot see a move, so the block before it tells the copies apart."""
+        note = "See the table above for details."
+        one, two = f"{self.INTRO}\n\n{note}\n\n", f"{self.NEXT}\n\n{note}\n\n"
+        self.doc.write_text(one + two + self.TEXT + "\n")
+        self._post(line=3)
+        assert self._placed(two + self.TEXT + "\n\n" + one) == ("attached", (9, 9))
+
+    # Longer than what is above the copies, so the diff's longest run ends in it.
+    TAIL = "\n\n".join(f"Closing point {n} is about something else." for n in "abcdef")
+
+    @pytest.mark.parametrize("before, line, now, expected", [
+        # A section made from a copy of his, below it.
+        ("## One\n\nP\n\n", 3, "## One\n\nP\n\n## Two\n\nP\n\n", 3),
+        ("## One\n\nP\n\n## Two\n\nP\n\n", 7,
+         "## One\n\nP\n\n## Two\n\nP\n\n## Three\n\nP\n\n", 7),
+        # Above it.
+        ("## One\n\nP\n\n", 3, "## Two\n\nP\n\n## One\n\nP\n\n", 7),
+        # The two change places.
+        ("## One\n\nP\n\n## Two\n\nP\n\n", 7, "## Two\n\nP\n\n## One\n\nP\n\n", 3),
+        ("## One\n\nP\n\n## Two\n\nP\n\n", 3, "## Two\n\nP\n\n## One\n\nP\n\n", 7),
+        # The block before the copies is the same too; the one before that is not.
+        ("## 1\n\n### Test\n\nP\n\n", 5,
+         "## 1\n\n### Test\n\nP\n\n## 2\n\n### Test\n\nP\n\n", 5),
+        ("## 1\n\n### Test\n\nP\n\n", 5,
+         "## 2\n\n### Test\n\nP\n\n## 1\n\n### Test\n\nP\n\n", 11),
+        # His is what the document starts with.
+        ("P\n\n", 1, "P\n\n## Two\n\nP\n\n", 1),
+    ])
+    def test_a_copy_is_told_by_what_leads_up_to_it(self, before, line, now, expected):
+        before, now = (
+            part.replace("P", self.TEXT) + self.TAIL + "\n" for part in (before, now)
+        )
+        self.doc.write_text(before)
+        self._post(line=line)
+        assert self._placed(now) == ("attached", (expected, expected))
+
+    def test_copies_that_follow_the_same_block_are_not_told_apart(self):
+        """Two release sections, each with the same heading and paragraph.
+
+        The one he commented in goes.  The other's paragraph is not what he meant.
+        """
+        same = "### Testing\n\nRun the whole suite before you merge."
+        other = f"{self.NEXT}\n\n{same}\n\n{self.TEXT}\n"
+        self.doc.write_text(f"{self.INTRO}\n\n{same}\n\n{other}")
+        self._post(line=5)
+        assert self._placed(other)[0] == "deleted"
+
+    def test_a_copy_put_after_the_same_block_is_not_told_apart_either(self):
+        """The pair was in the old version once, and is in the new one twice."""
+        note = "See the table above for details."
+        one, two = f"{self.INTRO}\n\n{note}\n\n", f"{self.NEXT}\n\n{note}\n\n"
+        self.doc.write_text(one + two + self.TEXT + "\n")
+        self._post(line=3)
+        assert self._placed(two + self.TEXT + "\n\n" + one + one)[0] == "deleted"
+
+    # -- rule 3 --
+
+    def test_text_that_moved_and_was_reworded_is_searched_for(self):
+        """No four words of it are together any more, so the diff sees nothing."""
+        self.doc.write_text(self.DOC.replace(self.TEXT, "a b c d e f g h i j k"))
+        self._post()
+        moved = self.DOC.replace(f"{self.TEXT}\n\n", "") + "\na b c X e f g Y i j k\n"
+        assert self._placed(moved) == ("edited", (7, 7))
+
+    def test_a_text_too_short_for_the_diff_is_placed_by_its_block(self):
+        self.doc.write_text(f"## Notes\n\n{self.TEXT}\n\n## Notes\n\n{self.NEXT}\n")
+        self._post(line=5)
+        assert self._placed("Hi.\n\n## Notes\n\nNew.\n\n## Notes\n\nNew too.\n") == (
+            "attached", (7, 7))
+
+    @pytest.mark.parametrize("text, state", [
+        ("one two three", "attached"), ("one two three four", "deleted"),
+    ])
+    def test_four_words_are_long_enough_for_the_diff(self, text, state):
+        self.doc.write_text(f"{text}\n\n{self.INTRO}\n\n{text}\n")
+        self._post(line=5)
+        assert self._placed(f"{text}\n\n{self.INTRO}\n")[0] == state
+
+    # -- rule 4 --
+
+    def test_deleted_text_is_drawn_after_what_came_before_it(self):
+        self._post()
+        two_lines = self.INTRO.replace("says", "\nsays")
+        [c] = self._listed(f"New.\n\n{two_lines} And more.\n\n{self.NEXT}\n")
+        assert (c["deleted"], c["edited"], c["detached"]) == (True, False, False)
+        assert (c["line_start"], c["line_end"]) == (4, 4)
+        assert c["deleted_after"] == "The opening paragraph says what this is"
+        assert c["range_text"] == c["anchor_text"] == self.TEXT
+        assert self._groups() == {"3": [(c["id"], 0)]}, "on the block that holds the words"
+
+    def test_with_nothing_left_before_it_it_is_on_the_first_block(self):
+        c = self._post()
+        [listed] = self._listed(f"\n\nAll new.\n\n{self.NEXT}\n")
+        assert (listed["deleted"], listed["deleted_after"]) == (True, None)
+        assert listed["line_start"] == listed["line_end"] == 1
+        assert self._groups() == {"3": [(c["id"], 0)]}
+
+    def test_text_that_is_put_back_gets_its_comment_back(self):
+        self._post()
+        assert self._placed(self.DOC.replace(self.TEXT, "New."))[0] == "deleted"
+        assert self._placed("New.\n\n" + self.DOC) == ("attached", (7, 7))
+
+    def test_a_slide_separator_that_is_gone(self):
+        """It has no words, so only its place can be told."""
+        self.doc.write_text(f"{self.INTRO}\n\n---\n\n{self.TEXT}\n")
+        self._post(line=3)
+        assert self._placed(f"New.\n\n{self.INTRO}\n\n{self.TEXT}\n") == (
+            "deleted", (3, 3))
+
+    def test_a_reply_to_it_takes_its_range(self):
+        root = self._post(quote="one copy")
+        self.doc.write_text(self.DOC.replace(self.TEXT, "New."))
+        reply = self._post(line=7, parent_id=root["id"])
+        for column in ("anchor_text", "base_version", "range_start", "range_end"):
+            assert reply[column] == root[column] is not None, column
+        assert self._groups() == {"3": [(root["id"], 0), (reply["id"], 1)]}
+
+    def test_a_new_comment_on_the_block_does_not_join_it(self):
+        root = self._post()
+        self.doc.write_text(self.DOC.replace(self.TEXT, "New."))
+        new = self._post(line=3)
+        assert new["parent_id"] is None
+        assert self._groups() == {"3": [(root["id"], 0), (new["id"], 0)]}
+
+    # -- rule 5, and rows that no rule reads --
+
+    def test_an_empty_file_has_no_place(self):
+        self._post()
+        assert self._placed("") == ("detached", (None, None))
+
+    def test_a_row_with_no_range_is_searched_for(self):
+        self._post()
+        _forget_ranges(self.db)
+        [c] = self._listed(self.DOC.replace(self.TEXT, "New."))
+        assert (c["detached"], c["deleted"], c["range_text"]) == (True, False, None)
+        reworded = self.TEXT.replace("shown", "sent")
+        assert self._placed(self.DOC.replace(self.TEXT, reworded))[0] == "edited"
+
+    def test_a_version_that_is_not_kept_is_no_range(self):
+        import sqlite3
+
+        self._post()
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("DELETE FROM snapshots")
+        conn.close()
+        [c] = self._listed(self.DOC.replace(self.TEXT, "New."))
+        assert (c["detached"], c["range_text"]) == (True, None)
+
+    def test_range_text_is_what_he_selected(self):
+        self._post(quote="one copy")
+        [c] = self._listed(self.DOC.replace(self.TEXT, "New."))
+        assert c["range_text"] == "one copy"
+
+    def test_a_table_is_counted_by_its_records(self, anchored):
+        """A line of a table is a block; the same text as markdown is one block."""
+        table = anchored["dir"] / "t.csv"
+        table.write_text("name,note\nada,first of them all\nbob,second of them all\n")
+        self._post(line=3, path="t.csv")
+        table.write_text("name,note\nbob,second of them all\nada,first of them all\n")
+        [c] = self.client.get("/api/comments?path=t.csv").json()
+        assert (c["line_start"], c["edited"], c["deleted"]) == (2, False, False)

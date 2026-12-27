@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """List a file's comments across all versions, placed as the web view places them.
 
-A comment is on the block it was written about, found by its text when the block
-was edited (DR-27), or detached when the text is gone (DR-26).
+A comment is on the block that holds what it was written about, also when that
+was edited.  When the text is gone it is where the text used to be (DR-33).
 
 CLI usage:
     python list_comments.py --file PATH [--repo PATH] [--db PATH]
@@ -79,6 +79,8 @@ def _status_of(row: dict, stored_line: int) -> str:
     """How the comment got to where the listing puts it."""
     if row["detached"]:
         return "detached"
+    if row["deleted"]:
+        return "deleted"
     if row["edited"]:
         return "edited"
     return "current" if row["line_start"] == stored_line else "mapped"
@@ -96,9 +98,12 @@ def collect_comments(
     - original_line_start, original_line_end: as stored in the DB
     - current_line_start, current_line_end: translated to current version (or None)
     - original_commit: short commit hash where the comment was anchored (or None)
-    - status: 'current', 'mapped' (its block moved), 'edited' (its block was
-      found by its old text) or 'detached' (its text is gone)
+    - status: 'current', 'mapped' (its block moved), 'edited' (its text was),
+      'deleted' (its text is gone, and the line is where it was) or 'detached'
+      (it has no place in the file)
     - anchor_text: the source of the block it was written on, when recorded
+    - range_text: the text it was written about, when recorded
+    - deleted_after: the last words before deleted text that are still there
     - file_id: the blob/hash the comment was stored against
     """
     abs_file = str(Path(file_path).resolve())
@@ -130,7 +135,6 @@ def collect_comments(
             if c["id"] not in seen_ids:
                 seen_ids.add(c["id"])
                 rows.append(c)
-    conn.close()
 
     source = ""  # a deleted file holds no text, so its comments detach
     target = Path(abs_file)
@@ -138,7 +142,8 @@ def collect_comments(
         source = target.read_text(encoding="utf-8", errors="replace")
     blocks = _anchor_blocks(source, target)
     stored = {c["id"]: (c["line_start"], c["line_end"]) for c in rows}
-    _resolve_comment_blocks(rows, blocks, len(source.splitlines()))
+    _resolve_comment_blocks(conn, target, source, rows, blocks)
+    conn.close()
 
     results = []
     for c in rows:
@@ -159,6 +164,8 @@ def collect_comments(
             "parent_id": c["parent_id"],
             "quote": c["quote"],
             "anchor_text": c["anchor_text"],
+            "range_text": c["range_text"],
+            "deleted_after": c["deleted_after"],
             "original_line_start": line_start,
             "original_line_end": line_end,
             "original_commit": commit[:8] if commit else None,
@@ -188,6 +195,10 @@ def format_text(results: list[dict], file_path: str) -> str:
     for c in results:
         if c["status"] == "detached":
             loc = "DETACHED (text not in the file)"
+        elif c["status"] == "deleted":
+            loc = "DELETED TEXT"
+            if c["deleted_after"]:
+                loc += f" (was after L{c['current_line_start']})"
         else:
             if c["current_line_start"] == c["current_line_end"]:
                 loc = f"L{c['current_line_start']}"
@@ -209,7 +220,9 @@ def format_text(results: list[dict], file_path: str) -> str:
         edited_tag = " [EDITED]" if c["status"] == "edited" else ""
         resolved_tag = " [RESOLVED]" if c["resolved"] else ""
         lines.append(f"  #{c['id']} by {c['author']}{edited_tag}{resolved_tag}{origin}")
-        if c["status"] in ("detached", "edited") and c["anchor_text"]:
+        if c["deleted_after"]:
+            lines.append(f"    deleted after: {c['deleted_after']}")
+        if c["status"] in ("detached", "deleted", "edited") and c["anchor_text"]:
             for text_line in c["anchor_text"].split("\n"):
                 lines.append(f"    | {text_line}")
         if c.get("quote"):

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from db import create_comment, get_connection, init_db
+from db import create_comment, get_connection, init_db, save_snapshot
 from list_comments import collect_comments, format_text
 
 
@@ -259,7 +259,7 @@ class TestQuote:
             "status": "current", "original_commit": None,
             "original_line_start": 1, "original_line_end": 1,
             "current_line_start": 1, "current_line_end": 1,
-            "quote": "the old name",
+            "quote": "the old name", "deleted_after": None,
         }]
         lines = format_text(results, "doc.md").splitlines()
         i = lines.index("  #3 by a")
@@ -347,8 +347,11 @@ class TestPlacedByBlock:
 
     V1 = "# Title\n\nfirst paragraph\n\ntarget paragraph,\nsecond line\n"
 
-    def _comment(self, repo, conn, *, line=5, **over):
-        """Write V1, commit it, and comment on *line* through the server's anchor."""
+    def _comment(self, repo, conn, *, line=5, ranged=False, **over):
+        """Write V1, commit it, and comment on *line* through the server's anchor.
+
+        The base version is left out unless *ranged*, as on a row from before DR-31.
+        """
         from server import _block_anchor_for_new_comment
 
         doc = repo / "doc.md"
@@ -361,6 +364,8 @@ class TestPlacedByBlock:
             anchor_commit=_run_git(repo, "rev-parse", "HEAD"),
             **_block_anchor_for_new_comment(doc, doc.read_text(), line),
         )
+        if ranged:
+            row["base_version"] = save_snapshot(conn, self.V1)
         return doc, create_comment(conn, **{**row, **over})
 
     def _collect(self, repo, db_path, doc):
@@ -438,9 +443,31 @@ class TestPlacedByBlock:
         self._collect(temp_repo, db_path, doc)
         assert get_comment(conn, row["id"]) == row
 
-    def test_a_deleted_file_still_lists_its_comments(self, temp_repo, temp_db):
+    def test_deleted_text_is_printed_where_it_was(self, temp_repo, temp_db):
+        """DR-33: between the comments on the text that is still there."""
         db_path, conn = temp_db
-        doc, row = self._comment(temp_repo, conn)
+        doc, lost = self._comment(temp_repo, conn, ranged=True)
+        doc.write_text("# Title\n\nnow the first paragraph is longer\n")
+        [c] = self._collect(temp_repo, db_path, doc)
+        assert (c["status"], c["deleted_after"]) == ("deleted", None)
+        assert c["range_text"] == "target paragraph,\nsecond line"
+        assert format_text([c], "doc.md").splitlines()[3] == "--- DELETED TEXT ---"
+
+        self.V1 = "one two three four\n\ntarget\n\nfive six seven eight\n"
+        doc, lost = self._comment(temp_repo, conn, ranged=True, line=3)
+        _, kept = self._comment_on(temp_repo, conn, doc, 5)
+        doc.write_text("\none two three four\n\nfive six seven eight\n")
+        listed = self._collect(temp_repo, db_path, doc)[-2:]
+        assert [c["id"] for c in listed] == [lost["id"], kept["id"]]
+        lines = format_text(listed, "doc.md").splitlines()
+        assert lines[3] == "--- DELETED TEXT (was after L2) ---"
+        assert lines[4].startswith(f"  #{lost['id']} by a")
+        assert lines[5:8] == ["    deleted after: one two three four", "    | target", "    b"]
+
+    @pytest.mark.parametrize("ranged", [False, True])
+    def test_a_deleted_file_still_lists_its_comments(self, temp_repo, temp_db, ranged):
+        db_path, conn = temp_db
+        doc, row = self._comment(temp_repo, conn, ranged=ranged)
         doc.unlink()
         [c] = self._collect(temp_repo, db_path, doc)
         assert c["status"] == "detached"
