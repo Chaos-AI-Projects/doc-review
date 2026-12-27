@@ -60,6 +60,10 @@ assertDeep("whitespace runs match across a line break",
     qm.quoteSegments(["first line\nsecond line"], "line second"),
     [{ node: 0, start: 6, end: 17 }]);
 
+assertDeep("and across one in the quote",
+    qm.quoteSegments(["first line second line"], "line\n second"),
+    [{ node: 0, start: 6, end: 17 }]);
+
 assertDeep("whitespace run spanning nodes",
     qm.quoteSegments(["end of one ", " start"], "one start"),
     [
@@ -115,23 +119,48 @@ assertDeep("selection over the server cap falls back",
     qm.selectionQuote(selection(a, b, long), cell([a, b])),
     "");
 
-/* ── quotesByBlock: which quotes a row highlights ── */
+assertDeep("the copy that is asked for",
+    qm.quoteSegments(["ab ", "ab ab"], "ab", 2),
+    [{ node: 1, start: 3, end: 5 }]);
 
-// A resolved one is here only while the reader is showing them (DR-29).
-assertDeep("quoted comments on the block",
-    qm.quotesForBlock([
-        { quote: "alpha", resolved: 0 },
-        { quote: null, resolved: 0 },
-        { quote: "beta", resolved: 1 },
-        { quote: "gamma", resolved: 0, detached: true },
-        { quote: "epsilon", resolved: 0, deleted: true },
-        { quote: "delta" },
-    ]),
-    ["alpha", "beta", "delta"]);
+assertDeep("copies that overlap are counted",
+    qm.quoteSegments(["a a a"], "a a", 1),
+    [{ node: 0, start: 2, end: 5 }]);
 
-assertDeep("no comments",
-    qm.quotesForBlock(undefined),
+assertDeep("a copy that is not there: no mark",
+    qm.quoteSegments(["ab ab"], "ab", 2),
     []);
+
+// One pattern for this many words overflows V8's stack, and the error would
+// stop app.js, so nobody could comment on the page any more.
+var many = new Array(20001).join("word ");
+assertDeep("a text of many words",
+    qm.quoteSegments(["a ", many + "end"], many + "end"),
+    [{ node: 1, start: 0, end: 100003 }]);
+
+/* ── marksByLine: what each block highlights (DR-34) ── */
+
+function M(line, text, copy, gap) {
+    return { line: line, text: text, copy: copy || 0, gap: !!gap };
+}
+
+assertDeep("marks go to the block they name, whichever block the card is on",
+    qm.marksByLine([
+        { marks: [M(3, "alpha"), M(5, "beta")] },
+        { marks: [] },
+        { marks: [M(3, "gamma", 1)] },
+    ]),
+    { 3: [M(3, "alpha"), M(3, "gamma", 1)], 5: [M(5, "beta")] });
+
+assertDeep("two comments on the same words, or at the same gap, draw one mark",
+    qm.marksByLine([
+        { marks: [M(3, "alpha")] }, { marks: [M(3, "alpha")] },
+        { marks: [M(3, "alpha", 0, true)] }, { marks: [M(3, "alpha", 0, true)] },
+        { marks: [M(3, "alpha", 1)] },
+    ]),
+    { 3: [M(3, "alpha"), M(3, "alpha", 0, true), M(3, "alpha", 1)] });
+
+assertDeep("no comments", qm.marksByLine([]), {});
 
 /* ── markQuotes: the DOM half, on a stub just deep enough to split text ──
  *
@@ -145,6 +174,10 @@ function T(data) {
         nodeType: 3, data: data, parentNode: null,
         get parentElement() { return this.parentNode; },
         get length() { return this.data.length; },
+        get nextSibling() {
+            var kids = this.parentNode.childNodes;
+            return kids[kids.indexOf(this) + 1] || null;
+        },
         splitText: function (at) {
             var rest = T(this.data.slice(at));
             this.data = this.data.slice(0, at);
@@ -184,9 +217,10 @@ function E(tag, className, kids) {
             }
             return null;
         },
-        querySelectorAll: function () {  // only ever "mark.comment-quote"
+        setAttribute: function (name, value) { this[name] = value; },
+        querySelectorAll: function () {  // only ever "mark.comment-quote, .comment-gap"
             return walk(this).filter(function (n) {
-                return n.nodeName === "MARK" && n.className === "comment-quote";
+                return n.className === "comment-quote" || n.className === "comment-gap";
             });
         },
         normalize: function () {
@@ -223,14 +257,14 @@ function html(n) {
 }
 
 var cellP = E("td", "line-content", [E("p", "", ["one ", E("em", "", ["two"]), " three"])]);
-qm.markQuotes(cellP, ["ne two th"], doc);
+qm.markQuotes(cellP, [M(1, "ne two th")], doc);
 assertDeep("mark spans an inline element piecewise", html(cellP),
     '<td class="line-content"><p>o<mark class="comment-quote">ne </mark>' +
     '<em><mark class="comment-quote">two</mark></em>' +
     '<mark class="comment-quote"> th</mark>ree</p></td>');
 
-qm.markQuotes(cellP, ["ne two th"], doc);
-qm.markQuotes(cellP, ["ne two th"], doc);
+qm.markQuotes(cellP, [M(1, "ne two th")], doc);
+qm.markQuotes(cellP, [M(1, "ne two th")], doc);
 assertDeep("re-marking never nests", html(cellP),
     '<td class="line-content"><p>o<mark class="comment-quote">ne </mark>' +
     '<em><mark class="comment-quote">two</mark></em>' +
@@ -243,14 +277,14 @@ assertDeep("no quotes restores the original text", html(cellP),
 // A <mark> directly inside <ul> or <tr> is an anonymous box: a phantom
 // blank line in a list, a phantom column or row in a table.
 var cellList = E("td", "line-content", [E("ul", "", ["\n", E("li", "", ["item one"]), "\n", E("li", "", ["item two"]), "\n"])]);
-qm.markQuotes(cellList, ["item one item two"], doc);
+qm.markQuotes(cellList, [M(1, "item one item two")], doc);
 assertDeep("list: no mark between items", html(cellList),
     '<td class="line-content"><ul>\\n<li><mark class="comment-quote">item one</mark></li>' +
     '\\n<li><mark class="comment-quote">item two</mark></li>\\n</ul></td>');
 
 var cellTable = E("td", "line-content", [E("table", "", ["\n", E("tbody", "", ["\n",
     E("tr", "", ["\n", E("td", "", ["c"]), "\n", E("td", "", ["d"]), "\n"]), "\n"])])]);
-qm.markQuotes(cellTable, ["c d"], doc);
+qm.markQuotes(cellTable, [M(1, "c d")], doc);
 assertDeep("table: no mark between cells", html(cellTable),
     '<td class="line-content"><table>\\n<tbody>\\n<tr>\\n<td><mark class="comment-quote">c</mark></td>' +
     '\\n<td><mark class="comment-quote">d</mark></td>\\n</tr>\\n</tbody></table></td>');
@@ -258,7 +292,7 @@ assertDeep("table: no mark between cells", html(cellTable),
 // The same "\n" sits between block children of a blockquote or a loose
 // list item, so no parent list is complete: whitespace alone is never marked.
 var cellQuote = E("td", "line-content", [E("blockquote", "", ["\n", E("p", "", ["first para"]), "\n", E("p", "", ["second para"]), "\n"])]);
-qm.markQuotes(cellQuote, ["first para second para"], doc);
+qm.markQuotes(cellQuote, [M(1, "first para second para")], doc);
 assertDeep("blockquote: no mark between paragraphs", html(cellQuote),
     '<td class="line-content"><blockquote>\\n<p><mark class="comment-quote">first para</mark></p>' +
     '\\n<p><mark class="comment-quote">second para</mark></p>\\n</blockquote></td>');
@@ -266,15 +300,50 @@ assertDeep("blockquote: no mark between paragraphs", html(cellQuote),
 var cellLoose = E("td", "line-content", [E("ul", "", ["\n",
     E("li", "", ["\n", E("p", "", ["item a"]), "\n"]), "\n",
     E("li", "", ["\n", E("p", "", ["item b"]), "\n"]), "\n"])]);
-qm.markQuotes(cellLoose, ["item a item b"], doc);
+qm.markQuotes(cellLoose, [M(1, "item a item b")], doc);
 assertDeep("loose list: no mark beside a paragraph in an item", html(cellLoose),
     '<td class="line-content"><ul>\\n<li>\\n<p><mark class="comment-quote">item a</mark></p>\\n</li>' +
     '\\n<li>\\n<p><mark class="comment-quote">item b</mark></p>\\n</li>\\n</ul></td>');
 
 var cellMermaid = E("td", "line-content", [E("div", "mermaid", ["graph TD; A-->B"])]);
-qm.markQuotes(cellMermaid, ["A-->B"], doc);
+qm.markQuotes(cellMermaid, [M(1, "A-->B")], doc);
 assertDeep("diagram source stays unwrapped", html(cellMermaid),
     '<td class="line-content"><div class="mermaid">graph TD; A-->B</div></td>');
+
+/* ── the place of deleted text (DR-34) ── */
+
+function gapCell() { return E("td", "line-content", [E("p", "", ["one ", E("em", "", ["two"]), " three"])]); }
+var GAP = '<span class="comment-gap"></span>';
+
+var cellGap = gapCell();
+qm.markQuotes(cellGap, [M(1, "one two", 0, true)], doc);
+assertDeep("a gap goes after its text, and the text is not marked", html(cellGap),
+    '<td class="line-content"><p>one <em>two' + GAP + '</em> three</p></td>');
+assertDeep("and leaves no empty text node beside it",
+    cellGap.childNodes[0].childNodes[1].childNodes.length, 2);
+qm.markQuotes(cellGap, [M(1, "one two th", 0, true), M(1, "three")], doc);
+assertDeep("a gap inside a text node, moved, beside a mark over it", html(cellGap),
+    '<td class="line-content"><p>one <em>two</em> <mark class="comment-quote">th</mark>' + GAP +
+    '<mark class="comment-quote">ree</mark></p></td>');
+qm.markQuotes(cellGap, [], doc);
+assertDeep("taking it away restores the text", [html(cellGap), cellGap.childNodes[0].childNodes.length],
+    ['<td class="line-content"><p>one <em>two</em> three</p></td>', 3]);
+qm.markQuotes(cellGap, [M(1, "", 0, true)], doc);
+assertDeep("a gap with nothing before it is at the start", html(cellGap),
+    '<td class="line-content"><p>' + GAP + 'one <em>two</em> three</p></td>');
+qm.markQuotes(cellGap, [M(1, "gone", 0, true)], doc);
+assertDeep("a gap whose text is not there is not drawn", html(cellGap),
+    '<td class="line-content"><p>one <em>two</em> three</p></td>');
+
+var cellGapList = E("td", "line-content", [E("ul", "", ["\n", E("li", "", ["item"]), "\n"])]);
+qm.markQuotes(cellGapList, [M(1, "", 0, true)], doc);
+assertDeep("the start is inside the first item, not above it", html(cellGapList),
+    '<td class="line-content"><ul>\\n<li>' + GAP + 'item</li>\\n</ul></td>');
+
+var cellEmpty = E("td", "line-content", [E("hr", "", [])]);
+qm.markQuotes(cellEmpty, [M(1, "", 0, true)], doc);
+assertDeep("a block with no text holds it itself", html(cellEmpty),
+    '<td class="line-content">' + GAP + '<hr></hr></td>');
 
 /* ── quoteOccurrence: which copy was selected (DR-31) ── */
 

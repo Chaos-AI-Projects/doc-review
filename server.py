@@ -34,7 +34,14 @@ from fastapi.templating import Jinja2Templates
 from markupsafe import Markup
 
 from carry import MIN_RUN, carry, weight
-from char_range import comment_range
+from char_range import (
+    carry_over_spaces,
+    comment_range,
+    is_on_page,
+    only_copy_on_page,
+    place_on_page,
+    range_on_page,
+)
 from db import (
     create_comment,
     get_comment,
@@ -986,6 +993,82 @@ class _Placer(_BlockFinder):
             return None
         return self._blocks[now]
 
+    def marks(self, comment: dict, place: _Place, line: int) -> list[dict]:
+        """What the page highlights for *comment*, at *place* on the block at *line*.
+
+        Each mark is a ``text`` on the block at ``line``, and which ``copy`` of it
+        there.  A ``gap`` highlights nothing: the comment's text used to follow.
+
+        A comment on a whole block that is unchanged has none, because the block's
+        marker says it.  Nor has a reply with no selection, whose parent has them.
+        """
+        if place.deleted_at is not None:
+            return [self._gap(place.deleted_at, line)]
+        quote, range_text = comment["quote"], self.range_text(comment)
+        if quote and range_text in (None, comment["anchor_text"]):
+            # Which copy he selected is not known, so his range is the whole block.
+            if not place.edited or is_on_page(place.block, quote):
+                return [{"line": line, "text": quote, "copy": 0, "gap": False}]
+        elif quote:
+            return self._pieces(comment) or self._gone(comment, place.block)
+        if place.edited and self._searched_for(comment) is comment:
+            return self._pieces(comment)
+        return []
+
+    def _pieces(self, comment: dict) -> list[dict]:
+        """A mark on each piece of *comment*'s range, on whichever block it is."""
+        return [
+            {"line": block["start_line"], **found, "gap": False}
+            for start, end in self._pieces_of(comment)
+            for (at, stop), block in zip(self._block_spans, self._blocks)
+            if start < stop and end > at
+            and (found := range_on_page(block, max(start - at, 0), end - at))
+        ]
+
+    def _gone(self, comment: dict, block: dict) -> list[dict]:
+        """What to show for a selection that the diff did not carry to *block*.
+
+        It may be too short for the diff.  When it was the only copy in its block,
+        and is the only one in this, it is the same text.  Otherwise a copy that
+        is left is not what he selected, and the place where his was is shown.
+        """
+        line = block["start_line"]
+        same = only_copy_on_page(block, comment["anchor_text"], self.range_text(comment))
+        if same:
+            return [{"line": line, **same, "gap": False}]
+        if _digest_of(block) == _digest_of(comment):
+            return []  # nothing is gone from it
+        after = carry(
+            self._base_of(comment), self._source,
+            comment["range_start"], comment["range_end"],
+        ).after
+        start, end = self._block_spans[self._blocks.index(block)]
+        if after and start < after[1] <= end:
+            return [self._gap(after[1], line)]
+        return []
+
+    def _gap(self, at: int, line: int) -> dict:
+        """The mark of the place *at*, at the start of its block if no word is before."""
+        found = None
+        for (start, end), block in zip(self._block_spans, self._blocks):
+            if start < at <= end:
+                found = place_on_page(block, at - start)
+        return {"line": line, **(found or {"text": "", "copy": 0}), "gap": True}
+
+    def _pieces_of(self, comment: dict) -> list[tuple[int, int]]:
+        """What is left of *comment*'s own range, as ranges of the text now."""
+        base = self._base_of(comment)
+        if base is None:
+            return []
+        start, end = comment["range_start"], comment["range_end"]
+        block = self._same_copy(base, comment)
+        if block is None:
+            return carry(base, self._source, start, end).pieces
+        was = max(s for s in _outline(base, self._target)[1] if s <= start)
+        now, _ = self._block_spans[self._blocks.index(block)]
+        first, last = carry_over_spaces(base[was:], block["raw"], start - was, end - was)
+        return [(now + first, now + last)]
+
     def range_text(self, comment: dict) -> str | None:
         """The text *comment* was written about, None when it has no range."""
         base = self._base_of(comment)
@@ -1121,15 +1204,18 @@ def _resolve_comment_blocks(
       says what it was about.
     - A row with no ``block_id`` keeps its stored line.  It is not given an id:
       nothing says that the text at that line is still what it was about.
+    - ``marks`` says what the page highlights for it (DR-34).
     """
     placer = _Placer(
         conn, target, source, blocks, {c["id"]: dict(c) for c in comments}.get
     )
     total_lines = len(source.splitlines())
     group_of: dict[int, int | None] = {}
+    places: dict[int, _Place] = {}
 
     for c in comments:
-        block, c["edited"], deleted_at, after = placer.place(c)
+        places[c["id"]] = placer.place(c)
+        block, c["edited"], deleted_at, after = places[c["id"]]
         c["deleted"] = deleted_at is not None
         c["deleted_after"] = after or None
         c["range_text"] = placer.range_text(c)
@@ -1173,6 +1259,10 @@ def _resolve_comment_blocks(
                     c["line_start"] + span, max(total_lines, c["line_start"])
                 )
 
+    for c in comments:
+        c["marks"] = [] if c["detached"] else placer.marks(
+            c, places[c["id"]], group_of[c["id"]]
+        )
     return group_of
 
 

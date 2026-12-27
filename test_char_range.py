@@ -2,7 +2,15 @@
 
 import pytest
 
-from char_range import comment_range
+from char_range import (
+    _in_order,
+    comment_range,
+    is_on_page,
+    only_copy_on_page,
+    page_text,
+    place_on_page,
+    range_on_page,
+)
 from renderer import render_markdown_blocks
 
 
@@ -94,3 +102,165 @@ def test_a_table_record():
 def test_many_link_ends_do_not_backtrack():
     source = "a " + "](.)" * 5000 + " c\n"
     assert _range(source, 1, "a b")[0] == 0
+
+
+# -- the way back: from the source to the page (DR-34) --
+
+
+def _shown(source, text, copy=0, path=None):
+    """What the page highlights for the *copy*-th *text* of *source*'s first block."""
+    block = render_markdown_blocks(source, path)[0]
+    start = -1
+    for _ in range(copy + 1):
+        start = block["raw"].index(text, start + 1)
+    mark = range_on_page(block, start, start + len(text))
+    return mark and (mark["text"], mark["copy"])
+
+
+@pytest.mark.parametrize("source, text, expected", [
+    ("one two three\n", "two", ("two", 0)),
+    ("one two three\n", "one two three", ("one two three", 0)),
+    # Markup in the source is not on the page.
+    ("a **b** _c_ d\n", "b** _c", ("b c", 0)),
+    ("- item one\n- item two\n", "one\n- item", ("one\nitem", 0)),
+    ("AT&T &lt; x\n", "T &lt; x", ("T < x", 0)),
+    # A range can begin and end inside a word.
+    ("one two three\n", "e two thr", ("e two thr", 0)),
+    # Every Chinese character is a word, so markup may split a clause.
+    ("你**好**世界\n", "好**世", ("好世", 0)),
+    ("un*able* or unable\n", "able* or", ("able or", 0)),
+    # An image's text is not on the page.
+    ("![cat](a.png) or dog\n", "cat](a.png) or", ("or", 0)),
+    ("or dog ![cat](a.png)\n", "dog ![cat", ("dog", 0)),
+    # A link's address is not on the page, even where its words are.
+    ("[docs](docs/readme.md) docs\n", "docs", ("docs", 0)),
+    ("see [a](foo.md) now\n", "foo", None),
+    ("a --- b\n", "---", None),
+    ("a-- b\n", "--", None),
+    ("a --b\n", "--", None),
+])
+def test_a_range_is_found_on_the_page(source, text, expected):
+    assert _shown(source, text) == expected
+
+
+def test_the_copy_on_the_page_is_the_one_in_the_source():
+    assert _shown("the cat the dog the end\n", "the", 1) == ("the", 1)
+    assert _shown("the cat the dog the end\n", "the", 2) == ("the", 2)
+    # The address holds the second "docs" of the source, and the page has two.
+    assert _shown("[docs](docs/readme.md) docs\n", "docs", 2) == ("docs", 1)
+    # Copies that overlap are counted too, and so is one inside a word.
+    assert _shown("a a a\n", "a a", 1) == ("a a", 1)
+    assert _shown("other the\n", "the", 1) == ("the", 1)
+    assert _shown("aa a\n", "a", 2) == ("a", 2)
+    # A line break and a space are the same thing.
+    assert _shown("a b\nx a\nb\n", "a\nb") == ("a\nb", 1)
+
+
+@pytest.mark.parametrize("source, text, copy, expected", [
+    # The number of an item is not text on the page, and the item can say it.
+    ("1. Phase 1\n2. Phase 2\n3. Phase 3\n", "Phase 1", 0, ("Phase 1", 0)),
+    ("1. Phase 1\n2. Phase 2\n3. Phase 3\n", "Phase", 0, ("Phase", 0)),
+    ("1. Phase 1\n2. Phase 2\n3. Phase 3\n", "Phase", 2, ("Phase", 2)),
+    ("1. Python 3.1\n2. Python 3.2\n", "Python 3.1", 0, ("Python 3.1", 0)),
+    ("1. 1 apple\n", "1 apple", 0, ("1 apple", 0)),
+    ("1. Python 2\n2. Python 3\n", "Python 2", 0, ("Python 2", 0)),
+    ("- a 1\n  1) b 2\n  2) c\n", "b 2", 0, ("b 2", 0)),
+    ("> 1. a 2\n> 2. b\n", "a 2", 0, ("a 2", 0)),
+    # Not a marker, so it is on the page.
+    ("in\n2026. Then 3.5 more\n", "in\n2026", 0, ("in\n2026", 0)),
+    # Neither is the name of an entity, an image's text or a fence's language.
+    ("# c &lt;c c\n", "c", 1, ("c", 1)),
+    ("lt &lt; and lt\n", "lt", 0, ("lt", 0)),
+    ("caf&eacute; one caf&eacute; one\n", "one", 0, ("one", 0)),
+    ("`&lt;` or ``a ` &gt;`` [docs](docs.md) x\n", "docs", 0, ("docs", 0)),
+    ("`![alt](url)` or [docs](docs.md) x\n", "docs", 0, ("docs", 0)),
+    ("`![alt](url)` or [docs](docs.md) x\n", "alt](url", 0, ("alt](url", 0)),
+    # An address can hold brackets of its own.
+    ("a red [car](b.org/car_(red)) c\n", "car", 0, ("car", 0)),
+    ("a car ![car](car_(red).png) c\n", "car", 0, ("car", 0)),
+    # One word on the page and two in the source: the words around it still pair up.
+    ("[x](two.md) caf&eacute;s one two\n", "one two", 0, ("one two", 0)),
+    ("cat ![cat](a.png) dog\n", "cat", 0, ("cat", 0)),
+    ("```sh\nsh run\n```\n", "sh run", 0, ("sh run", 0)),
+    # In code they are text.
+    ("```\nlt &lt; lt\n```\n", "&lt; lt", 0, ("lt; lt", 0)),
+    ("`[a](b)` b &lt; x\n", "b)` b", 0, ("b) b", 0)),
+])
+def test_what_only_the_source_has_is_not_taken_for_the_page(source, text, copy, expected):
+    assert _shown(source, text, copy) == expected
+
+
+def test_a_selection_runs_past_an_address_with_brackets():
+    source = "a [car](b.org/car_(red)) c\n"
+    [block] = render_markdown_blocks(source)
+    start, end = comment_range(source, block, "car c", 0)
+    assert source[start:end] == "car](b.org/car_(red)) c"
+
+
+def test_a_call_in_code_is_not_an_address():
+    source = "```js\nconst event = 1;\nrun[name](event, str(ctx));\n```\n"
+    [block] = render_markdown_blocks(source)
+    start, end = comment_range(source, block, "event", 1)
+    assert (start, end) == (source.rindex("event"), source.rindex("event") + 5)
+
+
+def test_a_text_is_on_the_page_whatever_its_spaces():
+    [block] = render_markdown_blocks("a => **b** a\nc\n")
+    assert [is_on_page(block, t) for t in ("=>", " a \n c ", "b", "a b")] == [
+        True, True, True, False]
+
+
+@pytest.mark.parametrize("raw, source, text, expected", [
+    ("x his y", "none other his **y**\n", "his", ("his", 0)),
+    ("x one y", "none and one\n", "one", ("one", 1)),     # the first is in "none"
+    ("x one y", "none and two\n", "one", None),
+    ("x one y", "one and one\n", "one", None),
+    ("one one y", "one and two\n", "one", None),          # which of the two was it?
+    ("x one b y", "a **one** b c\n", "one b", ("one b", 0)),
+    ("\u8bf4\u4f60\u597d", "\u4f60\u597d\u4e16\u754c\n", "\u4f60\u597d", ("\u4f60\u597d", 0)),
+])
+def test_the_only_copy_is_counted_by_whole_words(raw, source, text, expected):
+    [block] = render_markdown_blocks(source)
+    found = only_copy_on_page(block, raw, text)
+    assert (found and (found["text"], found["copy"])) == expected
+
+
+def test_a_place_is_named_by_the_words_before_it():
+    [block] = render_markdown_blocks("a b c d e f g h i **j**. k\n")
+    at = block["raw"].index("**. k")
+    assert place_on_page(block, at) == {"text": "c d e f g h i j.", "copy": 0}
+    assert place_on_page(block, 1) == {"text": "a", "copy": 0}
+    [block] = render_markdown_blocks("![cat](a.png)\n")
+    assert place_on_page(block, 5) is None
+
+
+def test_the_place_before_a_word_does_not_have_that_word():
+    [block] = render_markdown_blocks("a b c\n")
+    assert place_on_page(block, block["raw"].index("c")) == {"text": "a b", "copy": 0}
+
+
+def test_words_that_touch_the_range_are_not_in_it():
+    source = "\u4f60\u597d\u4e16\n"
+    assert _shown(source, "\u597d") == ("\u597d", 0)
+
+
+def test_words_pair_up_from_the_end():
+    assert _in_order(["a", "b", "c", "a"], ["a", "c"]) == [(0, 0), (2, 1)]
+    assert _in_order(["a"], ["b"]) is None
+    assert _in_order(["a"], ["a", "a"]) is None
+
+
+def test_a_word_that_is_everywhere_in_a_long_block_is_paired():
+    """The page spells one word another way, so the words are compared as a diff."""
+    assert _shown("caf&eacute;s " + "a b " * 150 + "\n", "b", 149) == ("b", 149)
+
+
+def test_a_table_record_on_the_page():
+    block = render_markdown_blocks("name,qty\nbolt,4\n", "p.csv")[1]
+    mark = range_on_page(block, 5, 6)
+    assert (mark["text"], mark["copy"]) == ("4", 0)
+
+
+def test_the_text_of_the_page():
+    [block] = render_markdown_blocks("a **b** &lt; [c](d.md)\n")
+    assert page_text(block).strip() == "a b < c"

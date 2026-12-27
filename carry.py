@@ -10,17 +10,14 @@ import functools
 import re
 from typing import NamedTuple
 
-# A Chinese or Japanese character is a word of its own and weighs half a one:
-# \w+ alone would make one word of a whole clause.
-_CJK = "぀-ヿ㐀-鿿"
-_WORD = re.compile(rf"[{_CJK}]|[^\W{_CJK}]+")
-_IS_CJK = re.compile(f"[{_CJK}]")
+from char_range import CJK, PLACE_WORDS
+
+# A Chinese or Japanese character weighs half a word.
+_WORD = re.compile(rf"[{CJK}]|[^\W{CJK}]+")
+_IS_CJK = re.compile(f"[{CJK}]")
 
 # Matching text shorter than this is a coincidence: "the" survives any rewrite.
 MIN_RUN = 4
-
-# How many words name the place where text was deleted.
-AFTER_WORDS = 8
 
 
 class Carried(NamedTuple):
@@ -90,5 +87,5 @@ def carry(old: str, new: str, start: int, end: int) -> Carried:
             whole = complete
         earlier = [n for o, n in zip(olds, news) if o.end <= start]
         if earlier:
-            after = (earlier[-AFTER_WORDS:][0].start, earlier[-1].end)
+            after = (earlier[-PLACE_WORDS:][0].start, earlier[-1].end)
     return Carried(pieces, whole, after)

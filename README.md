@@ -101,7 +101,7 @@ Comments thread. Posting against a block that already carries a comment appends 
 thread instead of starting a second one. Each comment can be resolved and unresolved, and
 `POST /comment/{id}/resolve` and `.../unresolve` are the routes behind those controls.
 
-A resolved comment is hidden from the page: its card and its quote highlight go, and it no longer
+A resolved comment is hidden from the page: its card and its highlight go, and it no longer
 counts in its block's marker. A block with no open comment loses the marker and the tint. The **Show resolved (N)** button in the header brings all N of them back,
 and the browser remembers the choice. A page with nothing resolved has no such button. Resolving a
 comment hides that comment only: an open reply to it stays. The API,
@@ -135,6 +135,13 @@ character counts as half a word.
 
 The card of an edited comment has an "edited" badge and shows the original text. Commenting on its
 block answers it.
+
+The page highlights the selected words, the right copy of them when there are several. Of an edited
+comment it highlights every piece that is left, on whichever block each piece is now. A short vertical
+bar shows the place of deleted text, and of selected words that are gone from a block that is not.
+That second bar needs 4 unchanged words in the block before it, or nothing is drawn.
+When it cannot be told which copy of the words was selected, the first is highlighted. A comment on a whole block that is unchanged has no highlight,
+only its marker, and a reply with no selection leaves the highlight to its parent.
 
 The card of a comment on deleted text shows the original text and the last words before it that are
 still there. Its line is the one those words end on, or line 1 when none are left. It is answered with
@@ -224,13 +231,15 @@ curl 'http://127.0.0.1:28080/api/comments?path=notes/design.md'
 
 Each entry carries `id`, `file_id`, `file_path`, `line_start`, `line_end`, `author`, `body`,
 `parent_id`, `resolved`, `created_at`, `updated_at`, `edited`, `deleted`, `deleted_after`, `detached`,
-`range_text`, and the anchoring fields
+`range_text`, `marks`, and the anchoring fields
 `block_id`, `block_offset`, `block_context`, `anchor_commit`, `anchor_text`, `quote`, `base_version`,
 `range_start` and `range_end`. The line
 numbers are where the comment sits in the file as it is on disk now, not where it was written. They
 are `null` when `detached` is true. `range_text` is the text the comment was written about, and `null`
 when that was not recorded. When `deleted` is true the text is gone, and the line is where it used to
-be, after the words in `deleted_after`. See [Render and review](#render-and-review).
+be, after the words in `deleted_after`. `marks` is what the page highlights: each has a `text`, which
+`copy` of it to take, counting from 0, and the `line` its block starts on. One with `gap` set
+highlights nothing, and shows where deleted text used to follow. See [Render and review](#render-and-review).
 
 Posting a comment:
 
@@ -501,7 +510,7 @@ doc-review/
 ├── fit_check.py       # Headless-Chromium deck fit check (DR-13)
 ├── db.py              # SQLite data layer (comments CRUD)
 ├── file_id.py         # File identity derivation (git blob / content hash)
-├── char_range.py      # The character range a new comment is about
+├── char_range.py      # A comment's character range, and the same words on the page
 ├── carry.py           # Where that range is in a later version of the document
 ├── renderer.py        # Markdown → per-block HTML renderer (markdown-it-py)
 ├── view_specs.py      # Row/TOC/header/slide render specs — shared by the Jinja
@@ -529,10 +538,11 @@ doc-review/
 │   ├── comment_card.js # Markup of a comment and of the detached section
 │   ├── resolved_switch.js # Hides resolved comments and remembers it
 │   ├── mermaid_init.js # Mermaid container walk, shared by review and deck
-│   └── quote_mark.js  # Selection-anchored comments: match and highlight a quote
+│   └── quote_mark.js  # Selection-anchored comments: match and highlight text
 ├── test_db.py         # Data layer tests
 ├── test_carry.py      # Range-carrying tests
 ├── test_deleted_browser.py # Answering a comment on deleted text (Chromium)
+├── test_marks_browser.py # Highlights and the place of deleted text (Chromium)
 ├── test_file_id.py    # File ID derivation tests
 ├── test_renderer.py   # Renderer tests
 ├── test_presentation.py # Marp presentation mode + anchor-parity tests

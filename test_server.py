@@ -9743,3 +9743,230 @@ class TestPlacedByRange:
         table.write_text("name,note\nbob,second of them all\nada,first of them all\n")
         [c] = self.client.get("/api/comments?path=t.csv").json()
         assert (c["line_start"], c["edited"], c["deleted"]) == (2, False, False)
+
+
+class TestMarks:
+    """DR-34: what the page highlights for each comment."""
+
+    INTRO = "The opening paragraph says what this is."
+    TEXT = "The server keeps one copy of every version it has shown."
+    NEXT = "The closing paragraph says what comes after that."
+    DOC = f"# The title of it all\n\n{INTRO}\n\n{TEXT}\n\n{NEXT}\n"
+
+    @pytest.fixture(autouse=True)
+    def _doc(self, anchored):
+        self.client, self.doc, self.db = anchored["client"], anchored["doc"], anchored["db"]
+        self.doc.write_text(self.DOC)
+
+    def _post(self, line=5, **over):
+        resp = self.client.post("/api/comments", json={
+            "file_id": "f", "path": "doc.md", "line_start": line, "line_end": line,
+            "body": "b", **over,
+        })
+        assert resp.status_code == 201, resp.text
+        return resp.json()
+
+    def _marks(self, text=None):
+        """The marks of each comment in the order written, now the file is *text*."""
+        if text is not None:
+            self.doc.write_text(text)
+        listed = self.client.get("/api/comments?path=doc.md").json()
+        return [
+            [(m["line"], m["text"], m["copy"], m["gap"]) for m in c["marks"]]
+            for c in sorted(listed, key=lambda c: c["id"])
+        ]
+
+    def test_a_comment_on_an_unchanged_block_marks_nothing(self):
+        """Its marker says so already, and it would paint every block he commented on."""
+        self._post()
+        assert self._marks() == [[]]
+        assert self._marks("New.\n\n" + self.DOC) == [[]]
+
+    def test_the_selected_copy_is_marked(self):
+        self.doc.write_text("Go.\n\nthe cat, the dog, the end\n")
+        for copy in (1, 0):
+            self._post(line=3, quote="the", quote_occurrence=copy)
+        assert self._marks() == [[(3, "the", 1, False)], [(3, "the", 0, False)]]
+        assert self._marks("Go.\n\nNew.\n\nthe cat, the dog, the end\n") == [
+            [(5, "the", 1, False)], [(5, "the", 0, False)]]
+
+    @pytest.mark.parametrize("before, after, quote, copy, expected", [
+        # Spaces at the end of a line, taken off and put on.
+        ("The fox   \njumps over the lazy dog\n", "The fox\njumps over the lazy dog\n",
+         "lazy dog", 0, ("lazy dog", 0)),
+        ("one two\nfour the five the six\n", "one two  \nfour the five the six\n",
+         "the", 1, ("the", 1)),
+        # The next word touches the selected one.
+        ("one  \n\u4f60\u597d\n", "one\n\u4f60\u597d\n", "\u4f60", 0, ("\u4f60", 0)),
+        # Blank lines between two items, and inside the selection.
+        ("- a one\n\n\n\n- b two the the\n", "- a one\n\n- b two the the\n",
+         "the", 0, ("the", 0)),
+        ("- a one\n\n\n\n- b two one\n", "- a one\n\n- b two one\n",
+         "one\nb two", 0, ("one\n\n\nb two", 0)),
+    ])
+    def test_a_selection_in_a_block_where_only_spaces_changed(
+        self, before, after, quote, copy, expected
+    ):
+        """The block has the same id, and its text is at other places."""
+        self.doc.write_text("Go.\n\n" + before)
+        self._post(line=3, quote=quote, quote_occurrence=copy)
+        [[(line, text, copy, gap)]] = self._marks("Go.\n\n" + after)
+        assert (line, text.split(), copy, gap) == (3, expected[0].split(), expected[1], False)
+
+    def test_a_selection_in_an_edited_block(self):
+        self._post(quote="one copy of every version")
+        edited = "Any copy of every version, or one\n**copy** of every version: keeps one copy of every version."
+        [[mark]] = self._marks(self.DOC.replace(self.TEXT, edited))
+        assert mark == (5, "one copy of every version", 1, False)
+
+    def test_every_piece_that_is_left_is_marked(self):
+        self._post()
+        edited = "The server keeps one big copy of every version, and has shown it."
+        assert self._marks(self.DOC.replace(self.TEXT, edited)) == [[
+            (5, "The server keeps one", 0, False),
+            (5, "copy of every version", 0, False),
+        ]]
+
+    def test_a_paragraph_that_was_split_is_marked_in_both_halves(self):
+        self._post()
+        split = "The server keeps one new\n\ncopy of every version it has shown."
+        assert self._marks(self.DOC.replace(self.TEXT, split)) == [[
+            (5, "The server keeps one", 0, False),
+            (7, "copy of every version it has shown", 0, False),
+        ]]
+
+    def test_one_piece_over_two_blocks(self):
+        self._post(quote="keeps one copy of every version")
+        split = "The server keeps one\n\ncopy of every version it has shown."
+        assert self._marks(self.DOC.replace(self.TEXT, split)) == [[
+            (5, "keeps one", 0, False), (7, "copy of every version", 0, False),
+        ]]
+
+    def test_deleted_text_marks_the_place_it_was(self):
+        self._post()
+        c = self._post(quote="one copy")
+        gap = (3, self.INTRO, 0, True)
+        assert c["parent_id"] and self._marks(
+            self.DOC.replace(self.TEXT, "New.")) == [[gap], [gap]]
+
+    def test_the_place_can_be_inside_a_block(self):
+        self.doc.write_text(f"{self.INTRO} {self.TEXT}\n")
+        self._post(line=1, quote=self.TEXT)
+        assert self._marks(f"{self.INTRO} And more.\n") == [[(1, self.INTRO, 0, True)]]
+
+    def test_with_nothing_left_before_it_the_place_is_the_start(self):
+        self._post()
+        assert self._marks(f"\n\nAll new.\n\n{self.NEXT}\n") == [[(3, "", 0, True)]]
+
+    def test_a_reply_with_no_selection_marks_nothing(self):
+        """It is about what its parent is about, which is marked already."""
+        root = self._post(quote="one copy of every version")
+        self._post(parent_id=root["id"])
+        edited = self.TEXT.replace("one copy of every", "one good copy of every")
+        first, reply = self._marks(self.DOC.replace(self.TEXT, edited))
+        assert first == [(5, "copy of every version", 0, False)]
+        assert reply == []
+
+    def test_a_reply_marks_its_own_selection(self):
+        root = self._post()
+        self._post(parent_id=root["id"], quote="shown")
+        edited = self.TEXT.replace("one", "a")
+        first, reply = self._marks(self.DOC.replace(self.TEXT, edited))
+        assert [m[1] for m in first] == ["copy of every version it has shown"]
+        assert reply == [(5, "shown", 0, False)]
+
+    TWICE = "The report is very good and the summary is very good too, he said so."
+
+    @pytest.mark.parametrize("before, after, quote, copy, expected", [
+        # The words he selected are replaced, and another copy of them is left.
+        (TWICE, TWICE.replace("summary is very good", "summary is rather poor"),
+         "is very good", 1, ("The report is very good and the summary", True)),
+        # They are deleted from a sentence that is still there.
+        ("Here is a sentence and some words he selected here, with an end to it.",
+         "Here is a sentence, with an end to it.",
+         "and some words he selected here", None, ("Here is a sentence,", True)),
+        # They are the end of their block.
+        ("Here is a sentence and some words he selected here",
+         "Here is a sentence and some",
+         "words he selected here", None, ("Here is a sentence and some", True)),
+        # Every word around his is new, so the diff finds nothing.  There was one
+        # copy and there is one, so it is his.
+        ("a b c d e f his g h i j k", "a b c X e f his Y h i j k", "his", None,
+         ("his", False)),
+        # There was one, and there are two.
+        ("a b c d e f his g h i j k", "a b c d his X e f his Y h i j k", "his", None,
+         ("a b c d", True)),
+        # What is left of it is inside another word.
+        ("In this case it can delete a file.", "In this case it cannot delete a file.",
+         "can", None, ("In this case it", True)),
+    ])
+    def test_a_selection_that_is_gone_is_not_marked_on_other_words(
+        self, before, after, quote, copy, expected
+    ):
+        self.doc.write_text(self.DOC.replace(self.TEXT, before))
+        self._post(quote=quote, quote_occurrence=copy)
+        text, gap = expected
+        [[mark]] = self._marks(self.DOC.replace(self.TEXT, after))
+        assert mark == (5, " ".join(text.split()[-8:]), 0, gap)
+
+    def test_nothing_is_said_to_be_gone_from_a_block_that_is_unchanged(self):
+        """The page writes the address another way, so his word is not found on it."""
+        text = "Here is a link to <https://x.org/caf%C3%A9s> and more."
+        self.doc.write_text(self.DOC.replace(self.TEXT, text))
+        import sqlite3
+
+        c = self._post()
+        with sqlite3.connect(self.db) as conn:
+            at = self.doc.read_text().index("C3")
+            conn.execute(
+                "UPDATE comments SET quote = 'C3', range_start = ?, range_end = ? WHERE id = ?",
+                (at, at + 2, c["id"]))
+        conn.close()
+        assert self._marks() == [[]]
+
+    def test_a_place_outside_the_block_of_the_card_is_not_shown(self):
+        """The block moved and was reworded; where it was says nothing now."""
+        words = "a b c d e f his g h i j k"
+        self.doc.write_text(self.DOC.replace(self.TEXT, words))
+        self._post(quote="his")
+        moved = self.DOC.replace(f"{words}\n\n", "").replace(f"{self.TEXT}\n\n", "")
+        assert self._marks(moved + "\na b c X e f Z Y h i j k\n") == [[]]
+
+    def test_a_selection_that_is_no_range_is_looked_for_by_its_text(self):
+        """Which copy was selected is not known, so the page shows the first."""
+        self.doc.write_text("Go.\n\nthe cat, the dog, the end\n")
+        self._post(line=3, quote="the")
+        assert self._marks() == [[(3, "the", 0, False)]]
+
+    def test_an_edit_does_not_turn_it_into_the_whole_block(self):
+        self.doc.write_text(self.DOC.replace(self.TEXT, "The tool maps a => b in every case so far."))
+        self._post(quote="=>")
+        edited = "The tool maps a => b in every case until now."
+        assert self._marks(self.DOC.replace(self.TEXT, edited)) == [[(5, "=>", 0, False)]]
+        # It is gone, and what is left of its block is all there is to show.
+        gone = "The tool maps a to b in every case until now."
+        assert self._marks(self.DOC.replace(self.TEXT, gone)) == [[
+            (5, "The tool maps a", 0, False), (5, "b in every case", 0, False)]]
+
+    def test_the_place_after_a_block_without_words(self):
+        """There is nothing on the page to put it after, so it is at the start."""
+        image = "![a picture of the cat](cat.png)"
+        self.doc.write_text(f"{image}\n\n{self.TEXT}\n")
+        self._post(line=3)
+        assert self._marks(f"{image}\n\nNew.\n") == [[(1, "", 0, True)]]
+
+    def test_a_row_with_no_range_is_marked_by_its_text(self):
+        self._post(quote="one copy")
+        self._post(line=3)
+        _forget_ranges(self.db)
+        assert self._marks() == [[(5, "one copy", 0, False)], []]
+
+    def test_a_detached_comment_marks_nothing(self):
+        self._post(quote="one copy")
+        assert self._marks("") == [[]]
+
+    def test_the_page_gets_them(self):
+        self._post(quote="one copy")
+        payload = self.client.get("/api/source?path=doc.md").json()
+        [c] = payload["comments_by_block"]["5"]
+        assert c["marks"] == [{"line": 5, "text": "one copy", "copy": 0, "gap": False}]

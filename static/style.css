@@ -746,6 +746,17 @@ mark.comment-quote {
     border-bottom: 2px solid var(--warn-rule);
     padding: 0;
 }
+/* DR-34: where the text of a comment was, now that it is deleted.  Its color
+   and thickness are the underline's.  It is empty, so that it adds nothing to
+   a selection or to the text that quotes are matched against. */
+.comment-gap {
+    display: inline-block;
+    width: 0;
+    height: 1.1em;
+    border-left: 3px solid var(--warn-rule);
+    margin: 0 .15em;
+    vertical-align: text-bottom;
+}
 .comment-quote-text,
 .comment-quote-preview {
     border-left: 3px solid var(--warn-rule);

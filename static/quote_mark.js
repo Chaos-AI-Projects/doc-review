@@ -1,12 +1,14 @@
 /* doc-review — selection-anchored comments (DR-7).
  *
  * A comment can carry a `quote`: the text the reviewer selected inside the
- * block before clicking it.  The quote is stored with the comment and
- * highlighted wherever the block is rendered.  A comment without one is on
- * the whole block, as every comment written before DR-7 is.
+ * block before clicking it.  A comment without one is on the whole block.
+ *
+ * What is highlighted comes from the server, as the `marks` of each comment
+ * (DR-34).  A mark names a text on a block, and which copy of it.  One with
+ * `gap` set highlights nothing: it shows where deleted text used to follow.
  *
  * The matching rules (quoteSegments, selectionQuote, quoteOccurrence,
- * quotesForBlock) are DOM-free so test_quote_mark.js can `require()` the code the browser runs.
+ * marksByLine) are DOM-free so test_quote_mark.js can `require()` the code the browser runs.
  * markQuotes is the thin DOM half; app.js consumes all of it as
  * `window.docReviewQuote`.
  */
@@ -18,22 +20,33 @@
      * anchors to the block instead. */
     var MAX_QUOTE_CHARS = 2000;
 
-    function escapeRegExp(s) {
-        return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    }
-
-    /* Where `quote` first appears across a block's text nodes, as one
-     * {node, start, end} slice per node it touches.  `texts` holds each text
-     * node's data in document order.  Whitespace runs match each other,
-     * because Selection.toString() and the DOM disagree on soft line breaks. */
-    function quoteSegments(texts, quote) {
-        var q = (quote || "").trim();
+    /* Where copy number `copy` of `quote`, counting from 0, is across a block's
+     * text nodes, as one {node, start, end} slice per node it touches.  `texts`
+     * holds each text node's data in document order.  Whitespace runs match each
+     * other, because Selection.toString() and the DOM disagree on soft line
+     * breaks.  Copies may overlap: the server counts them so (char_range.py).
+     *
+     * It is a plain search, not a pattern.  A mark can be a whole block, and V8
+     * refuses a pattern of some thousand words. */
+    function quoteSegments(texts, quote, copy) {
+        var q = (quote || "").trim().replace(/\s+/g, " ");
         if (!q) return [];
-        var pattern = q.split(/\s+/).map(escapeRegExp).join("\\s+");
-        var m = new RegExp(pattern).exec(texts.join(""));
-        if (!m) return [];
-        var from = m.index;
-        var to = m.index + m[0].length;
+        // The text with each run of whitespace as one space, and where in the
+        // text each character of that is.
+        var text = texts.join("");
+        var flat = text.replace(/\s+/g, " ");
+        var found = -1;
+        for (var n = 0; n <= (copy || 0); n++) {
+            found = flat.indexOf(q, found + 1);
+            if (found < 0) return [];
+        }
+        var at = [];
+        for (var c = 0; c < text.length; c++) {
+            if (BLANK.test(text[c]) && c && BLANK.test(text[c - 1])) continue;
+            at.push(c);
+        }
+        var from = at[found];
+        var to = at[found + q.length - 1] + 1;
         var segments = [];
         var offset = 0;
         for (var i = 0; i < texts.length; i++) {
@@ -87,17 +100,22 @@
         return quoteOccurrence(all.toString(), before.toString().length, quote);
     }
 
-    /* Quotes a block highlights, of the comments on screen (DR-29 hides the
-     * resolved ones before they get here).  The text of a detached comment, or
-     * of one on deleted text, is gone from this block, so highlighting a
-     * lookalike would claim a passage it was never about. */
-    function quotesForBlock(comments) {
-        var out = [];
-        for (var i = 0; i < (comments || []).length; i++) {
-            var c = comments[i];
-            if (c.quote && !c.detached && !c.deleted) out.push(c.quote);
-        }
-        return out;
+    /* The marks of the comments on screen (DR-29 hides the resolved ones before
+     * they get here), by the line of the block each is on.  That is not always
+     * the block with the card: a paragraph that was split has marks in both
+     * halves.  Two comments on the same words draw one mark. */
+    function marksByLine(comments) {
+        var byLine = {};
+        var seen = {};
+        comments.forEach(function (c) {
+            c.marks.forEach(function (m) {
+                var key = JSON.stringify([m.line, m.text, m.copy, m.gap]);
+                if (seen[key]) return;
+                seen[key] = true;
+                (byLine[m.line] = byLine[m.line] || []).push(m);
+            });
+        });
+        return byLine;
     }
 
     /* Rendered diagrams are SVG, and mermaid reads its source from text that
@@ -123,11 +141,35 @@
         return nodes;
     }
 
-    /* Wrap each quote's first occurrence in `cell` in <mark class="comment-quote">.
-     * Marks from an earlier pass are removed first, so calling this again
-     * after a re-render never nests them. */
-    function markQuotes(cell, quotes, doc) {
-        var old = cell.querySelectorAll("mark.comment-quote");
+    var GAP_TITLE = "Text that a comment is about was deleted after this point";
+
+    /* Draw a gap after the last of `segs`, or at the start of the block when it
+     * has no text to follow. */
+    function markGap(cell, mark, nodes, segs, doc) {
+        if (mark.text && !segs.length) return;
+        var gap = doc.createElement("span");
+        gap.className = "comment-gap";
+        gap.title = GAP_TITLE;
+        gap.setAttribute("role", "img");
+        gap.setAttribute("aria-label", GAP_TITLE);
+        if (mark.text) {
+            var last = segs[segs.length - 1];
+            var before = nodes[last.node];
+            var after = last.end < before.data.length
+                ? before.splitText(last.end) : before.nextSibling;
+            before.parentNode.insertBefore(gap, after);
+            return;
+        }
+        var first = nodes.filter(function (n) { return !BLANK.test(n.data); })[0];
+        if (first) first.parentNode.insertBefore(gap, first);
+        else cell.insertBefore(gap, cell.firstChild);
+    }
+
+    /* Wrap the text of each mark in `cell` in <mark class="comment-quote">, and
+     * draw each gap.  Those of an earlier pass are removed first, so calling
+     * this again after a re-render never nests them. */
+    function markQuotes(cell, marks, doc) {
+        var old = cell.querySelectorAll("mark.comment-quote, .comment-gap");
         for (var i = 0; i < old.length; i++) {
             var mark = old[i];
             while (mark.firstChild) mark.parentNode.insertBefore(mark.firstChild, mark);
@@ -135,11 +177,15 @@
         }
         if (old.length) cell.normalize();
 
-        for (var q = 0; q < quotes.length; q++) {
+        for (var q = 0; q < marks.length; q++) {
             var nodes = textNodes(cell, doc);
             var segs = quoteSegments(
-                nodes.map(function (t) { return t.data; }), quotes[q]
+                nodes.map(function (t) { return t.data; }), marks[q].text, marks[q].copy
             );
+            if (marks[q].gap) {
+                markGap(cell, marks[q], nodes, segs, doc);
+                continue;
+            }
             for (var s = 0; s < segs.length; s++) {
                 var t = nodes[segs[s].node];
                 if (BLANK.test(t.data.slice(segs[s].start, segs[s].end))) continue;
@@ -159,7 +205,7 @@
         selectionQuote: selectionQuote,
         quoteOccurrence: quoteOccurrence,
         selectionOccurrence: selectionOccurrence,
-        quotesForBlock: quotesForBlock,
+        marksByLine: marksByLine,
         markQuotes: markQuotes,
     };
 

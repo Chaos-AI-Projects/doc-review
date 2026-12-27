@@ -237,19 +237,20 @@
     }
     drawRowComments();
 
-    /* Highlight every visible comment's quoted span.  Called after each render
+    /* Highlight what every visible comment is about.  Called after each render
      * that replaces block HTML: the server's, the Pyodide re-render that
      * overwrites it, and a soft swap (the double-render trap). */
     function markAllQuotes() {
         if (!quoteLogic) return;
+        var marks = quoteLogic.marksByLine(
+            Object.keys(commentsData).map(visibleAt).flat()
+        );
         var rows = document.querySelectorAll("#source tr.source-line");
         for (var i = 0; i < rows.length; i++) {
             var cell = rows[i].querySelector(".line-content");
             if (!cell) continue;
             var key = rows[i].getAttribute("data-line-start");
-            quoteLogic.markQuotes(
-                cell, quoteLogic.quotesForBlock(visibleAt(key)), document
-            );
+            quoteLogic.markQuotes(cell, marks[key] || [], document);
         }
     }
     window.docReviewMarkQuotes = markAllQuotes;
