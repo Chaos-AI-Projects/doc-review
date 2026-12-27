@@ -48,7 +48,8 @@ comments:
     range_end   INTEGER              -- offsets into that version: the selected words,
                                      -- or the whole block.  Written once and never
                                      -- moved.  All three are NULL when the line was
-                                     -- in no block, and on older rows.
+                                     -- in no block, and on older rows
+                                     -- backfill_ranges.py has not filled.
 
 snapshots:
     version     TEXT PRIMARY KEY     -- SHA-256 of content
@@ -279,6 +280,23 @@ def set_comment_anchor_text(
     conn.execute(
         "UPDATE comments SET anchor_text = ? WHERE id = ? AND anchor_text IS NULL",
         (anchor_text, comment_id),
+    )
+    conn.commit()
+
+
+def set_comment_range(
+    conn: sqlite3.Connection, comment_id: int, content: str, start: int, end: int
+) -> None:
+    """Fill in the range of a row written before DR-31, measured in *content*.
+
+    Bookkeeping like ``set_comment_anchor_text()``: ``updated_at`` stays, and a
+    range that is already stored is never replaced.
+    """
+    version = save_snapshot(conn, content)
+    conn.execute(
+        """UPDATE comments SET base_version = ?, range_start = ?, range_end = ?
+           WHERE id = ? AND base_version IS NULL""",
+        (version, start, end, comment_id),
     )
     conn.commit()
 

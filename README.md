@@ -157,6 +157,11 @@ python backfill_anchor_text.py path/to/docs --db comments.db
 It copies the database to `comments.db.bak-anchor-text-<time>` before writing, and exits 1 when some
 comment's text was found nowhere.
 
+`backfill_ranges.py` takes the same arguments. It fills in `base_version` and the range on comments
+written before those columns existed. The base is the newest git revision, at or before the time of the
+comment, that holds the commented block. When there is none, it is the first later revision that does,
+then the current file. Its backup is `comments.db.bak-ranges-<time>`.
+
 A comment is looked up by its **path**, which is what carries it across an edit. Renaming a file
 orphans its comments; there is no rename handling. `file_id` is a separate value, recorded on each
 comment and used to find legacy rows that predate the path column. It is a git blob object id when
@@ -483,6 +488,7 @@ doc-review/
 ├── list_comments.py   # Comment listing straight from the DB: no running server,
 │                      # but it needs the server's dependencies installed
 ├── backfill_anchor_text.py # Fill anchor_text on comments that predate it
+├── backfill_ranges.py # Fill base_version and the range on comments that predate them
 ├── parity_fixture.py  # Canonical fixture for server/client render parity
 ├── pyproject.toml     # Package + dev-dependency declaration
 ├── METADATA.toml      # Monorepo project metadata (copybara-sync action)
@@ -510,6 +516,7 @@ doc-review/
 ├── test_comments_cli.py # CLI tests
 ├── test_list_comments.py # Offline listing tests
 ├── test_backfill_anchor_text.py # Backfill tests
+├── test_backfill_ranges.py # Range backfill tests
 ├── test_parity.py     # Server/client render parity
 ├── test_server.py     # Route-level tests
 ├── test_spa_nav.js    # Soft-navigation tests (node)

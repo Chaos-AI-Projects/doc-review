@@ -101,10 +101,12 @@ def _copy_into(db: Path, dest: sqlite3.Connection) -> None:
         source.close()
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="Fill in anchor_text on comments written before DR-25."
-    )
+def run(argv: list[str] | None, description: str, tag: str, fill) -> int:
+    """The command line of a backfill, where ``fill(conn, root)`` does the work.
+
+    *fill* returns how many comments it could not fill.  *tag* names the backup.
+    """
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("source", help="Directory the server serves")
     parser.add_argument("--db", default="comments.db", help="SQLite DB path")
     parser.add_argument(
@@ -125,7 +127,7 @@ def main(argv: list[str] | None = None) -> int:
         print("dry run: nothing is written")
     else:
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        backup_path = db.with_name(f"{db.name}.bak-anchor-text-{stamp}")
+        backup_path = db.with_name(f"{db.name}.bak-{tag}-{stamp}")
         backup = sqlite3.connect(backup_path)
         _copy_into(db, backup)
         backup.close()
@@ -133,9 +135,16 @@ def main(argv: list[str] | None = None) -> int:
         conn = get_connection(db)
     try:
         init_db(conn)
-        return 1 if backfill(conn, Path(args.source).resolve()) else 0
+        return 1 if fill(conn, Path(args.source).resolve()) else 0
     finally:
         conn.close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    return run(
+        argv, "Fill in anchor_text on comments written before DR-25.",
+        "anchor-text", backfill,
+    )
 
 
 if __name__ == "__main__":

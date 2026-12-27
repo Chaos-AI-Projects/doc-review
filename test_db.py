@@ -17,6 +17,7 @@ from db import (
     resolve_comment,
     save_snapshot,
     set_comment_anchor_text,
+    set_comment_range,
     unresolve_comment,
 )
 
@@ -530,6 +531,16 @@ class TestSnapshots:
         assert (c["base_version"], c["range_start"], c["range_end"]) == ("v", 3, 9)
         c = _make_comment(conn)
         assert (c["base_version"], c["range_start"], c["range_end"]) == (None,) * 3
+
+    def test_a_range_is_filled_in_once(self, conn):
+        c, other = _make_comment(conn), _make_comment(conn)
+        set_comment_range(conn, c["id"], "One text.", 4, 8)
+        set_comment_range(conn, c["id"], "Another.", 0, 7)
+        version = save_snapshot(conn, "One text.")
+        assert get_comment(conn, c["id"]) == {
+            **c, "base_version": version, "range_start": 4, "range_end": 8
+        }
+        assert get_comment(conn, other["id"]) == other
 
     def test_migration_adds_the_range_and_keeps_old_rows(self, conn):
         c = _make_comment(conn, body="keep me")

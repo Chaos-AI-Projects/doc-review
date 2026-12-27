@@ -780,7 +780,7 @@ class _BlockFinder:
         if not comment.get("block_id"):
             return None, False
         comment = self._searched_for(comment)
-        block = self._unchanged(comment)
+        block = self.unchanged(comment)
         if block is not None:
             return block, False
         block = self._quoting(comment) or self._most_similar(comment)
@@ -807,7 +807,7 @@ class _BlockFinder:
             comment = parent
         return comment
 
-    def _unchanged(self, comment: dict) -> dict | None:
+    def unchanged(self, comment: dict) -> dict | None:
         """The block that a comment's stored id names (#467).
 
         The id is ``digest-occurrence``.  The digest is the block's *text*, so
