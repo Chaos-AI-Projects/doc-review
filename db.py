@@ -42,10 +42,23 @@ comments:
                                      -- after an edit (DR-27).  NULL
                                      -- when the line was in no block, and on older rows
                                      -- backfill_anchor_text.py has not filled.
+    base_version TEXT                -- the version of the document the comment was
+                                     -- written on (DR-31), a key of snapshots
+    range_start INTEGER              -- what the comment is about, as Python character
+    range_end   INTEGER              -- offsets into that version: the selected words,
+                                     -- or the whole block.  Written once and never
+                                     -- moved.  All three are NULL when the line was
+                                     -- in no block, and on older rows.
+
+snapshots:
+    version     TEXT PRIMARY KEY     -- SHA-256 of content
+    content     TEXT NOT NULL        -- the full text of one version of a document
+    seen_at     TEXT NOT NULL        -- when it was last opened or commented on
 """
 
+import hashlib
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 _SCHEMA = """\
@@ -67,6 +80,9 @@ CREATE TABLE IF NOT EXISTS comments (
     block_context TEXT,
     quote       TEXT,
     anchor_text TEXT,
+    base_version TEXT,
+    range_start INTEGER,
+    range_end   INTEGER,
     FOREIGN KEY (parent_id) REFERENCES comments(id)
 );
 CREATE INDEX IF NOT EXISTS idx_comments_file_lines
@@ -76,6 +92,17 @@ CREATE INDEX IF NOT EXISTS idx_comments_file_path
 CREATE INDEX IF NOT EXISTS idx_comments_block_id
     ON comments (block_id);
 """
+
+_SNAPSHOTS = """\
+CREATE TABLE IF NOT EXISTS snapshots (
+    version TEXT PRIMARY KEY,
+    content TEXT NOT NULL,
+    seen_at TEXT NOT NULL
+);
+"""
+
+# How long a version that no comment uses is kept for a page still open on it.
+SNAPSHOT_DAYS = 14
 
 
 def _now_iso() -> str:
@@ -118,6 +145,12 @@ def init_db(conn: sqlite3.Connection) -> None:
             conn.execute("ALTER TABLE comments ADD COLUMN quote TEXT")
         if "anchor_text" not in cols:
             conn.execute("ALTER TABLE comments ADD COLUMN anchor_text TEXT")
+        if "base_version" not in cols:
+            conn.execute("ALTER TABLE comments ADD COLUMN base_version TEXT")
+        if "range_start" not in cols:
+            conn.execute("ALTER TABLE comments ADD COLUMN range_start INTEGER")
+        if "range_end" not in cols:
+            conn.execute("ALTER TABLE comments ADD COLUMN range_end INTEGER")
         # Ensure all indexes exist
         conn.executescript(
             "CREATE INDEX IF NOT EXISTS idx_comments_file_lines"
@@ -127,7 +160,38 @@ def init_db(conn: sqlite3.Connection) -> None:
             "CREATE INDEX IF NOT EXISTS idx_comments_block_id"
             "    ON comments (block_id);\n"
         )
-        conn.commit()
+    conn.executescript(_SNAPSHOTS)
+    conn.commit()
+
+
+def save_snapshot(conn: sqlite3.Connection, content: str) -> str:
+    """Keep *content* as a version of a document, and return its version.
+
+    A version already kept is marked as seen now.  A version no comment uses is
+    deleted SNAPSHOT_DAYS after it was last seen.
+    """
+    version = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    now = datetime.now(timezone.utc)
+    conn.execute(
+        """INSERT INTO snapshots (version, content, seen_at) VALUES (?, ?, ?)
+           ON CONFLICT (version) DO UPDATE SET seen_at = excluded.seen_at""",
+        (version, content, now.isoformat()),
+    )
+    conn.execute(
+        """DELETE FROM snapshots WHERE seen_at < ? AND version NOT IN
+           (SELECT base_version FROM comments WHERE base_version IS NOT NULL)""",
+        ((now - timedelta(days=SNAPSHOT_DAYS)).isoformat(),),
+    )
+    conn.commit()
+    return version
+
+
+def get_snapshot(conn: sqlite3.Connection, version: str) -> str | None:
+    """The text of *version*, or None when it is not kept."""
+    row = conn.execute(
+        "SELECT content FROM snapshots WHERE version = ?", (version,)
+    ).fetchone()
+    return row["content"] if row else None
 
 
 def create_comment(
@@ -146,17 +210,21 @@ def create_comment(
     block_context: str | None = None,
     quote: str | None = None,
     anchor_text: str | None = None,
+    base_version: str | None = None,
+    range_start: int | None = None,
+    range_end: int | None = None,
 ) -> dict:
     now = _now_iso()
     cur = conn.execute(
         """INSERT INTO comments (file_id, line_start, line_end, author, body,
                                  parent_id, resolved, created_at, updated_at,
                                  file_path, anchor_commit, block_id, block_offset,
-                                 block_context, quote, anchor_text)
-           VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                 block_context, quote, anchor_text,
+                                 base_version, range_start, range_end)
+           VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (file_id, line_start, line_end, author, body, parent_id, now, now,
          file_path, anchor_commit, block_id, block_offset, block_context, quote,
-         anchor_text),
+         anchor_text, base_version, range_start, range_end),
     )
     conn.commit()
     return dict(conn.execute("SELECT * FROM comments WHERE id=?", (cur.lastrowid,)).fetchone())

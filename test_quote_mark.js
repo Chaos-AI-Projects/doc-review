@@ -275,6 +275,33 @@ qm.markQuotes(cellMermaid, ["A-->B"], doc);
 assertDeep("diagram source stays unwrapped", html(cellMermaid),
     '<td class="line-content"><div class="mermaid">graph TD; A-->B</div></td>');
 
+/* ── quoteOccurrence: which copy was selected (DR-31) ── */
+
+var three = "the cat, the dog, the end";
+assertDeep("the first copy", qm.quoteOccurrence(three, 0, "the"), 0);
+assertDeep("the second copy", qm.quoteOccurrence(three, 9, "the"), 1);
+assertDeep("the last copy", qm.quoteOccurrence(three, 18, "the"), 2);
+assertDeep("a copy inside a word counts",
+    qm.quoteOccurrence("other the", 6, "the"), 1);
+assertDeep("a selection inside a word", qm.quoteOccurrence("other the", 1, "the"), 0);
+assertDeep("a leading space or bracket is skipped",
+    qm.quoteOccurrence("the (the) x", 3, "(the)"), 1);
+assertDeep("anything but words may sit between",
+    qm.quoteOccurrence("a b \u2014 a\n(b)", 6, "a b"), 1);
+assertDeep("letters outside ASCII are words",
+    qm.quoteOccurrence("caf\u00e9 \u4f60\u597d caf\u00e9", 8, "caf\u00e9"), 1);
+assertDeep("an underscore is between words, because it can be emphasis",
+    qm.quoteOccurrence("a_b a b", 4, "a b"), 1);
+assertDeep("a selection that starts at an underscore",
+    qm.quoteOccurrence("b _b", 2, "_b"), 1);
+assertDeep("no words", qm.quoteOccurrence("a --- b", 2, "---"), null);
+assertDeep("no quote", qm.quoteOccurrence("a b", 0, ""), null);
+assertDeep("nothing after the start", qm.quoteOccurrence("a b.", 3, "b"), null);
+assertDeep("words that are not there", qm.quoteOccurrence("a b", 0, "a c"), null);
+assertDeep("a copy that overlaps the one before is not counted",
+    qm.quoteOccurrence("a a a", 2, "a a"), null);
+assertDeep("no selection", qm.selectionOccurrence(null, null, "", null), null);
+
 if (failures.length) {
     process.stderr.write("FAIL test_quote_mark.js\n  " + failures.join("\n  ") + "\n");
     process.exit(1);

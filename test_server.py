@@ -2047,7 +2047,7 @@ class TestApiSource:
     def test_payload_shape(self, client):
         data = _api_source(client).json()
         assert set(data) == {
-            "path", "file_id", "source", "toc", "comments_by_block",
+            "path", "file_id", "version", "source", "toc", "comments_by_block",
             "detached_comments",
         }
         assert data["path"] == "test.md"
@@ -2159,8 +2159,8 @@ class TestApiSource:
         assert "blocks" in payload, "builder must also supply server-side blocks"
         expected = {
             k: v for k, v in payload.items()
-            if k in {"path", "file_id", "source", "toc", "comments_by_block",
-                     "detached_comments"}
+            if k in {"path", "file_id", "version", "source", "toc",
+                     "comments_by_block", "detached_comments"}
         }
         # JSON round-trip normalises int block keys to strings.
         assert _api_source(client).json() == json.loads(json.dumps(expected))
@@ -5596,8 +5596,8 @@ class TestCrossBlockOrCrossFileExplicitParent:
         with no evidence in *either* direction, and "names a comment on another
         file" is a positive claim about the document -- made here on the
         strength of a permission bit.  Accepting is also what every neighbour on
-        this path already does with the same file: ``_block_anchor_for_new_comment()``
-        answers ``(None, None, None)`` and ``_BlockFinder.find()`` answers
+        this path already does with the same file: ``_new_comment_anchor()``
+        records no block and ``_BlockFinder.find()`` answers
         ``None``, both meaning "no placement to compare against, so nothing to
         refuse on".
 
@@ -9301,3 +9301,158 @@ class TestReplyFollowsItsParent:
                          (second["id"], first["id"]))
         listed = client.get("/api/comments?path=doc.md").json()
         assert [c["line_start"] for c in listed] == [5, 5]
+
+
+class TestCharacterRange:
+    """DR-31: a new comment records its range and the version it counts in."""
+
+    DOC = "# Title\n\nthe cat and the **dog**\n\nLast words here now.\n"
+    # The paragraph with "cat" and the last one have both moved down a block.
+    EDITED = "# Title\n\nAn opening paragraph.\n\n" + DOC[len("# Title\n\n"):]
+
+    @pytest.fixture(autouse=True)
+    def _doc(self, source_dir):
+        self.file = Path(source_dir) / "test.md"
+        self.file.write_text(self.DOC)
+
+    def _post(self, client, line, status=201, **over):
+        resp = client.post("/api/comments", json={
+            "file_id": "f", "path": "test.md", "line_start": line, "line_end": line,
+            "body": "b", **over,
+        })
+        assert resp.status_code == status, resp.text
+        return resp.json()
+
+    def _range(self, comment):
+        import server
+        from db import get_snapshot
+
+        conn = server._conn()
+        try:
+            text = get_snapshot(conn, comment["base_version"])
+        finally:
+            conn.close()
+        return text, text[comment["range_start"]:comment["range_end"]]
+
+    def _version(self, client):
+        return client.get("/api/source?path=test.md").json()["version"]
+
+    def test_the_whole_block(self, client):
+        c = self._post(client, 3)
+        assert self._range(c) == (self.DOC, "the cat and the **dog**")
+
+    def test_the_selected_words(self, client):
+        c = self._post(client, 3, quote="and the dog")
+        assert self._range(c)[1] == "and the **dog"
+        assert c["quote"] == "and the dog"
+
+    def test_the_selected_copy(self, client):
+        c = self._post(client, 3, quote="the", quote_occurrence=1)
+        assert c["range_start"] == self.DOC.index("the **dog")
+        assert self._range(c)[1] == "the"
+
+    @pytest.mark.parametrize("occurrence, text", [("1", "the"), ("", "the cat and the **dog**")])
+    def test_the_web_form(self, client, occurrence, text):
+        """A blank occurrence is what the form sends when it has none."""
+        version = self._version(client)
+        self.file.write_text(self.EDITED)
+        resp = client.post("/comment", data={
+            "file_id": "f", "path": "test.md", "line_start": "3", "line_end": "3",
+            "body": "b", "quote": "the", "quote_occurrence": occurrence,
+            "version": version,
+        }, follow_redirects=False)
+        assert resp.status_code == 303
+        [c] = client.get("/api/comments?path=test.md").json()
+        assert self._range(c) == (self.DOC, text)
+
+    def test_a_line_in_no_block_has_no_range(self, client):
+        c = self._post(client, 2)
+        assert [c[k] for k in ("base_version", "range_start", "range_end")] == [None] * 3
+
+    def test_the_page_and_the_api_give_the_version_they_show(self, client):
+        version = self._version(client)
+        html = client.get("/view?path=test.md").text
+        assert f'name="version" value="{version}"' in html
+        self.file.write_text(self.EDITED)
+        assert self._version(client) != version
+
+    def test_an_edit_while_he_reads_does_not_move_the_comment(self, client):
+        """Line 3 was the cat on his page, and is another paragraph on disk."""
+        version = self._version(client)
+        self.file.write_text(self.EDITED)
+        c = self._post(client, 3, version=version)
+        assert self._range(c) == (self.DOC, "the cat and the **dog**")
+        assert c["anchor_text"] == "the cat and the **dog**"
+        [listed] = client.get("/api/comments?path=test.md").json()
+        assert (listed["line_start"], listed["edited"], listed["detached"]) == (5, False, False)
+
+    def test_it_joins_the_thread_on_the_block_that_shows_it(self, client):
+        version = self._version(client)
+        self.file.write_text(self.EDITED)
+        there = self._post(client, 5)
+        self._post(client, 3)
+        c = self._post(client, 3, version=version)
+        assert c["parent_id"] == there["id"]
+        # And that is the block an explicit parent has to be on.
+        self._post(client, 3, version=version, parent_id=there["id"])
+        self._post(client, 5, version=version, parent_id=there["id"], status=422)
+
+    @pytest.mark.parametrize("old, new, line", [
+        # The last block was reworded, so its id is not the one on his page.
+        ("Last words here now.", "Last words here today.", 5),
+        # A copy of the last block went in above it, so his is now the second.
+        ("the cat", "Last words here now.\n\nthe cat", 7),
+    ])
+    def test_it_joins_the_thread_when_the_block_id_changed(self, client, old, new, line):
+        version = self._version(client)
+        self.file.write_text(self.DOC.replace(old, new))
+        there = self._post(client, line)
+        c = self._post(client, 5, version=version)
+        assert c["block_id"] != there["block_id"]
+        assert c["parent_id"] == there["id"]
+        self._post(client, 5, version=version, parent_id=there["id"])
+
+    def test_text_gone_since_he_opened_the_page(self, client):
+        version = self._version(client)
+        self.file.write_text("# Title\n\nNothing of the sort.\n")
+        self._post(client, 3)
+        c = self._post(client, 3, version=version)
+        assert c["parent_id"] is None
+        assert self._range(c)[1] == "the cat and the **dog**"
+        assert client.get("/api/comments?path=test.md").json()[-1]["detached"] is True
+
+    @pytest.mark.parametrize("version", [None, "", "0" * 64])
+    def test_without_a_kept_version_it_is_the_file_on_disk(self, client, version):
+        self.file.write_text(self.EDITED)
+        c = self._post(client, 3, version=version)
+        assert self._range(c) == (self.EDITED, "An opening paragraph.")
+
+    def test_a_commit_is_recorded_only_for_the_text_it_holds(self, client, source_dir):
+        """`anchor_commit` says at which commit the lines were right."""
+        def git(*args):
+            subprocess.run(["git", "-C", source_dir, "-c", "user.name=t",
+                            "-c", "user.email=t@t", *args], check=True, capture_output=True)
+
+        version = self._version(client)
+        self.file.write_text(self.EDITED)
+        git("init")
+        git("add", "test.md")
+        git("commit", "-m", "edited")
+        assert self._post(client, 3)["anchor_commit"]
+        assert self._post(client, 3, version=self._version(client))["anchor_commit"]
+        assert self._post(client, 3, version=version)["anchor_commit"] is None
+
+    def test_a_reply_to_a_detached_comment_takes_its_range(self, client):
+        root = self._post(client, 3, quote="cat")
+        self.file.write_text("# Title\n\nNothing of the sort.\n")
+        reply = self._post(client, 3, parent_id=root["id"])
+        for column in ("base_version", "range_start", "range_end"):
+            assert reply[column] == root[column] is not None, column
+
+    def test_an_unreadable_file_still_takes_the_comment(self, client, monkeypatch):
+        import server
+
+        monkeypatch.setattr(Path, "read_text", lambda *a, **k: (_ for _ in ()).throw(OSError()))
+        monkeypatch.setattr(server, "_git_head_if_clean", lambda target: None)
+        c = self._post(client, 3)
+        assert (c["line_start"], c["base_version"]) == (3, None)

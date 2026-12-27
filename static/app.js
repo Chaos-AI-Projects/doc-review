@@ -153,14 +153,17 @@
     }
 
     /* The comment form for one block.  `quote` is the selected span the new
-     * comment anchors to, or "" for the whole block (DR-7). */
-    function commentFormHtml(startLine, endLine, quote) {
+     * comment anchors to, or "" for the whole block (DR-7), and `occurrence`
+     * says which copy of it in the block, or null (DR-31). */
+    function commentFormHtml(startLine, endLine, quote, occurrence) {
         var frag = formTpl.content.cloneNode(true);
         var form = frag.querySelector("form");
         form.querySelector('[name="line_start"]').value = startLine;
         form.querySelector('[name="line_end"]').value = endLine;
         var quoteInput = form.querySelector('[name="quote"]');
         if (quoteInput) quoteInput.setAttribute("value", quote || "");
+        form.querySelector('[name="quote_occurrence"]').value =
+            occurrence === null ? "" : occurrence;
         var preview = form.querySelector(".comment-quote-preview");
         if (preview && quote) {
             preview.textContent = quote;
@@ -238,12 +241,12 @@
 
     /* ── Show comments for a block in the sidebar ── */
 
-    function showBlockComments(startLine, endLine, quote) {
+    function showBlockComments(startLine, endLine, quote, occurrence) {
         var label = startLine === endLine
             ? "Line " + startLine
             : "Lines " + startLine + "-" + endLine;
         var html = "<h3>" + label + "</h3>" + blockCardsBox(startLine);
-        html += commentFormHtml(startLine, endLine, quote);
+        html += commentFormHtml(startLine, endLine, quote, occurrence);
 
         sidebar.innerHTML = html;
 
@@ -264,7 +267,7 @@
 
     /* ── Mobile: toggle inline comment panel under the block ── */
 
-    function showBlockCommentsMobile(startLine, endLine, quote) {
+    function showBlockCommentsMobile(startLine, endLine, quote, occurrence) {
         document.querySelectorAll(".inline-comments").forEach(function (el) {
             el.remove();
         });
@@ -273,7 +276,7 @@
         if (!row) return;
 
         var html = blockCardsBox(startLine) +
-            commentFormHtml(startLine, endLine, quote);
+            commentFormHtml(startLine, endLine, quote, occurrence);
 
         var panel = document.createElement("tr");
         panel.className = "inline-comments";
@@ -367,13 +370,17 @@
             // Text selected inside the clicked block becomes the anchor
             // (DR-7); a marker or line-number click is always the whole block.
             var quote = "";
+            var occurrence = null;
             if (contentEl && quoteLogic && window.getSelection) {
                 quote = quoteLogic.selectionQuote(window.getSelection(), contentEl);
+                occurrence = quoteLogic.selectionOccurrence(
+                    window.getSelection(), contentEl, quote, document
+                );
             }
             if (isMobile) {
-                showBlockCommentsMobile(startLine, endLine, quote);
+                showBlockCommentsMobile(startLine, endLine, quote, occurrence);
             } else {
-                showBlockComments(startLine, endLine, quote);
+                showBlockComments(startLine, endLine, quote, occurrence);
             }
         }
     });
@@ -524,6 +531,7 @@
         var tpl = formTpl.content;
         tpl.querySelector('[name="file_id"]').value = fields.formFileId;
         tpl.querySelector('[name="path"]').value = fields.formPath;
+        tpl.querySelector('[name="version"]').value = data.version;
     }
 
     function setEmbeddedJson(id, value) {

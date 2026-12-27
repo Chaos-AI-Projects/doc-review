@@ -105,6 +105,10 @@
         {# DR-7: the text selected inside the block, filled by app.js.  Blank
            means the comment is on the whole block. #}
         <input type="hidden" name="quote" value="">
+        {# DR-31: which copy of the quote in the block, filled by app.js, and
+           the version of the document on screen, which the lines count in. #}
+        <input type="hidden" name="quote_occurrence" value="">
+        <input type="hidden" name="version" value="{{ version }}">
         <blockquote class="comment-quote-preview" hidden></blockquote>
         {# No parent_id field: the server threads a new comment onto whatever
            its block already carries (#465 Phase 2).  This was a hardcoded

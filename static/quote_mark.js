@@ -5,8 +5,8 @@
  * highlighted wherever the block is rendered.  A comment without one is on
  * the whole block, as every comment written before DR-7 is.
  *
- * The matching rules (quoteSegments, selectionQuote, quotesForBlock) are
- * DOM-free so test_quote_mark.js can `require()` the code the browser runs.
+ * The matching rules (quoteSegments, selectionQuote, quoteOccurrence,
+ * quotesForBlock) are DOM-free so test_quote_mark.js can `require()` the code the browser runs.
  * markQuotes is the thin DOM half; app.js consumes all of it as
  * `window.docReviewQuote`.
  */
@@ -57,6 +57,34 @@
         var text = String(sel).trim();
         if (text.length > MAX_QUOTE_CHARS) return "";
         return text;
+    }
+
+    /* Which copy of `quote` in `text` was selected, counting from 0, or null.
+     * `before` is how much of `text` comes before the selection (DR-31).  The
+     * server finds the same copy in the markdown source, so this counts by the
+     * rule of _quote_pattern in char_range.py: words, with anything between. */
+    function quoteOccurrence(text, before, quote) {
+        var words = (quote || "").match(/[\p{L}\p{N}]+/gu);
+        if (!words) return null;
+        var lead = /[\p{L}\p{N}]/u.exec(text.slice(before));
+        if (!lead) return null;
+        var pattern = new RegExp(words.join("[^\\p{L}\\p{N}]+"), "gu");
+        var m;
+        for (var n = 0; (m = pattern.exec(text)); n++) {
+            if (m.index === before + lead.index) return n;
+        }
+        return null;
+    }
+
+    /* The occurrence of `quote`, which selectionQuote gave for `cell`. */
+    function selectionOccurrence(sel, cell, quote, doc) {
+        if (!quote) return null;
+        var all = doc.createRange();
+        all.selectNodeContents(cell);
+        var before = all.cloneRange();
+        var picked = sel.getRangeAt(0);
+        before.setEnd(picked.startContainer, picked.startOffset);
+        return quoteOccurrence(all.toString(), before.toString().length, quote);
     }
 
     /* Quotes a block highlights, of the comments on screen (DR-29 hides the
@@ -129,6 +157,8 @@
         MAX_QUOTE_CHARS: MAX_QUOTE_CHARS,
         quoteSegments: quoteSegments,
         selectionQuote: selectionQuote,
+        quoteOccurrence: quoteOccurrence,
+        selectionOccurrence: selectionOccurrence,
         quotesForBlock: quotesForBlock,
         markQuotes: markQuotes,
     };

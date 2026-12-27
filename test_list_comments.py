@@ -359,7 +359,7 @@ class TestPlacedByBlock:
             file_id=_blob_id(repo, doc), file_path="doc.md", line_start=line,
             line_end=line, author="a", body="b",
             anchor_commit=_run_git(repo, "rev-parse", "HEAD"),
-            **_block_anchor_for_new_comment(doc, line),
+            **_block_anchor_for_new_comment(doc, doc.read_text(), line),
         )
         return doc, create_comment(conn, **{**row, **over})
 
@@ -496,5 +496,5 @@ class TestPlacedByBlock:
         return doc, create_comment(
             conn, file_id=_blob_id(repo, doc), file_path="doc.md", line_start=line,
             line_end=line, author="a", body="kept",
-            **_block_anchor_for_new_comment(doc, line), **over,
+            **_block_anchor_for_new_comment(doc, doc.read_text(), line), **over,
         )

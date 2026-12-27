@@ -136,6 +136,16 @@ is shown on the nearest block above its line, or on the first block when there i
 The web view, `GET /api/comments` and `list_comments.py` place comments through the same code.
 Placement is worked out on each read and never written back.
 
+A new comment also records what it is about as a character range: `range_start` and `range_end` count
+characters in the text of the version it was written on, `base_version`. The range is the selected
+words, or the whole block when nothing was selected or the selection cannot be told from a copy of
+it. It is written once and never moved. Placement does not use it yet.
+
+The versions are kept in the `snapshots` table of the comment database. Opening a document saves the
+text that is shown, and its `version` goes back with the comment, so a comment is on the text its
+author was reading even when the file has been edited since. A version that no comment uses is deleted
+14 days after it was last opened.
+
 Comments written before the `anchor_text` column existed have none until it is filled in from the
 current file or from the file's git history:
 
@@ -163,7 +173,7 @@ JavaScript.
 | --- | --- | --- |
 | `GET /api/comments?path=<rel>` | — | Comments for a file, placed against the current text and sorted by line, detached ones last. |
 | `POST /api/comments` | JSON | Create a comment or reply. Returns the created comment with `201`. `422` if `parent_id` names no comment, or one on another file or block, and if the lines are missing on anything but a reply to a detached comment. |
-| `GET /api/source?path=<rel>` | — | Raw source, TOC, file id and comments for a file, without rendered blocks. |
+| `GET /api/source?path=<rel>` | — | Raw source, TOC, file id, version and comments for a file, without rendered blocks. |
 | `GET /api/blame?path=<rel>` | — | Per-line git blame for a tracked file. `404` when untracked, `502` when git does not answer. |
 | `POST /api/render` | JSON | Parse `{"source": "..."}` and return each block's `start_line` and `end_line`. |
 | `GET /api/parity-fixture` | — | The canonical fixture and expected block ranges, used to check the client renderer against the server one. |
@@ -192,7 +202,8 @@ curl 'http://127.0.0.1:28080/api/comments?path=notes/design.md'
 
 Each entry carries `id`, `file_id`, `file_path`, `line_start`, `line_end`, `author`, `body`,
 `parent_id`, `resolved`, `created_at`, `updated_at`, `edited`, `detached`, and the anchoring fields
-`block_id`, `block_offset`, `block_context`, `anchor_commit`, `anchor_text` and `quote`. The line
+`block_id`, `block_offset`, `block_context`, `anchor_commit`, `anchor_text`, `quote`, `base_version`,
+`range_start` and `range_end`. The line
 numbers are where the comment sits in the file as it is on disk now, not where it was written. They
 are `null` when `detached` is true. See [Render and review](#render-and-review).
 
@@ -213,7 +224,11 @@ detached comment needs no `line_start` or `line_end`.
 Pass `quote` to anchor the comment to a span inside its block rather than the whole block. The
 web UI fills it from the text selected when the block is clicked, and highlights it on render. On a
 phone the tap usually clears the selection first, so the comment lands on the whole block. A
-blank `quote` means the whole block, and one over 2000 characters is refused with `422`.
+blank `quote` means the whole block, and one over 2000 characters is refused with `422`. When the
+block shows the quote more than once, `quote_occurrence` says which copy, counting from 0.
+
+Pass the `version` from `GET /api/source` as well, and the lines and the quote are read in that
+version. Without it they are read in the file on disk.
 
 `comments_cli.py` wraps the two comment routes so a script does not have to build the JSON itself:
 

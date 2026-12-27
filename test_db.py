@@ -11,9 +11,11 @@ from db import (
     get_comment,
     get_connection,
     get_replies,
+    get_snapshot,
     init_db,
     list_comments,
     resolve_comment,
+    save_snapshot,
     set_comment_anchor_text,
     unresolve_comment,
 )
@@ -470,3 +472,75 @@ class TestAnchorText:
         c = _make_comment(conn, anchor_text="What the reviewer saw.")
         set_comment_anchor_text(conn, c["id"], "Something else.")
         assert get_comment(conn, c["id"])["anchor_text"] == "What the reviewer saw."
+
+
+class TestSnapshots:
+    """DR-31: the versions of a document that comments were written on."""
+
+    # sha256sum of the text, so a change of hash or encoding shows.
+    TEXT = "caf\u00e9\n"
+    VERSION = "7b49b9e063bd91a4f9252b413261f5557b9c570aa61516989499f64a62dbcdd6"
+
+    def _seen(self, conn, version, days_ago):
+        from datetime import datetime, timedelta, timezone
+
+        seen = datetime.now(timezone.utc) - timedelta(days=days_ago)
+        conn.execute("UPDATE snapshots SET seen_at = ? WHERE version = ?",
+                     (seen.isoformat(), version))
+        conn.commit()
+
+    def test_a_version_is_the_hash_of_its_text(self, conn):
+        assert save_snapshot(conn, self.TEXT) == self.VERSION
+        assert get_snapshot(conn, self.VERSION) == self.TEXT
+        assert get_snapshot(conn, "0" * 64) is None
+
+    def test_one_version_is_one_row(self, conn):
+        assert save_snapshot(conn, "a") == save_snapshot(conn, "a")
+        save_snapshot(conn, "b")
+        assert conn.execute("SELECT count(*) FROM snapshots").fetchone()[0] == 2
+
+    def test_only_an_old_version_no_comment_uses_is_deleted(self, conn):
+        used, unused, recent = (save_snapshot(conn, t) for t in ("u", "n", "r"))
+        _make_comment(conn, base_version=used)
+        _make_comment(conn)  # a NULL must not stop the deletion
+        self._seen(conn, used, 15)
+        self._seen(conn, unused, 14.1)
+        self._seen(conn, recent, 13.9)
+        save_snapshot(conn, "another")
+        assert get_snapshot(conn, used) == "u"
+        assert get_snapshot(conn, unused) is None
+        assert get_snapshot(conn, recent) == "r"
+
+    def test_seeing_a_version_again_keeps_it(self, conn):
+        version = save_snapshot(conn, "a")
+        self._seen(conn, version, 15)
+        save_snapshot(conn, "a")
+        save_snapshot(conn, "b")
+        assert get_snapshot(conn, version) == "a"
+
+    def test_a_snapshot_is_committed(self, tmp_path):
+        first = get_connection(tmp_path / "c.db")
+        init_db(first)
+        version = save_snapshot(first, "a")
+        first.close()
+        assert get_snapshot(get_connection(tmp_path / "c.db"), version) == "a"
+
+    def test_a_comment_stores_its_range(self, conn):
+        c = _make_comment(conn, base_version="v", range_start=3, range_end=9)
+        assert (c["base_version"], c["range_start"], c["range_end"]) == ("v", 3, 9)
+        c = _make_comment(conn)
+        assert (c["base_version"], c["range_start"], c["range_end"]) == (None,) * 3
+
+    def test_migration_adds_the_range_and_keeps_old_rows(self, conn):
+        c = _make_comment(conn, body="keep me")
+        # The undo the plan promises, which is also what an older DB looks like.
+        for column in ("base_version", "range_start", "range_end"):
+            conn.execute(f"ALTER TABLE comments DROP COLUMN {column}")
+        conn.execute("DROP TABLE snapshots")
+        conn.commit()
+
+        init_db(conn)
+        init_db(conn)  # idempotent
+
+        assert get_comment(conn, c["id"]) == c
+        assert get_snapshot(conn, save_snapshot(conn, "a")) == "a"

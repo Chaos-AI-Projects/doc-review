@@ -31,14 +31,17 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from markupsafe import Markup
 
+from char_range import comment_range
 from db import (
     create_comment,
     get_comment,
     get_connection,
+    get_snapshot,
     init_db,
     list_comments,
     list_comments_by_path,
     resolve_comment,
+    save_snapshot,
     unresolve_comment,
 )
 from file_id import derive_file_id
@@ -354,16 +357,21 @@ def _nearest_block_start(blocks: list[dict], line: int) -> int:
 
 
 def _block_anchor_for_new_comment(
-    target: Path, line_start: int
+    target: Path,
+    source: str,
+    line_start: int,
+    selected: str | None = None,
+    occurrence: int | None = None,
 ) -> dict:
-    """The block-anchor columns for a comment on *line_start*.
+    """The block-anchor columns for a comment on *line_start* of *source*.
 
-    ``block_id``, ``block_offset``, ``block_context`` and ``anchor_text``, as
-    ``create_comment()`` takes them; empty when the line is in no block.
+    ``block_id``, ``block_offset``, ``block_context``, ``anchor_text``,
+    ``range_start`` and ``range_end``, as ``create_comment()`` takes them; empty
+    when the line is in no block.
 
-    Derived server-side from the file as it is on disk, so every client — the
-    web form, the JSON API, the CLI — anchors the same way without having to
-    know that block ids exist.
+    Derived server-side, so every client — the web form, the JSON API, the CLI —
+    anchors the same way without having to know that block ids exist.  *source*
+    is the version the author was reading, which *target* may no longer hold.
 
     The offset is stored alongside the id because the id alone says *which* text
     a comment is about but not *where in it* the comment sits.  It is an offset
@@ -383,14 +391,13 @@ def _block_anchor_for_new_comment(
 
     So is the anchor text (DR-25), the block's whole source: the id is a hash of
     it, so once the block is edited nothing else says what the comment was about.
+
+    The range is the selected words, or the whole block (DR-31).
     """
-    try:
-        source = target.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return {}
     block = _block_at_line(_anchor_blocks(source, target), line_start)
     if block is None:
         return {}
+    range_start, range_end = comment_range(source, block, selected, occurrence)
     return {
         "block_id": block["block_id"],
         "block_offset": normalized_offset(
@@ -398,6 +405,8 @@ def _block_anchor_for_new_comment(
         ),
         "block_context": block["block_context"],
         "anchor_text": block["raw"],
+        "range_start": range_start,
+        "range_end": range_end,
     }
 
 
@@ -515,7 +524,7 @@ def _may_be_content_id_of(file_id: str | None, target: Path) -> bool:
     cannot act on it, which is what #470/#472 took off this field.
 
     It is the same answer its neighbours already give for the same file:
-    ``_block_anchor_for_new_comment()`` and ``_finder_for()`` both fall
+    ``_new_comment_anchor()`` and ``_finder_for()`` both fall
     back to "no placement to compare against" rather than to a refusal.  Kept
     out of ``derive_file_id()`` on purpose: an identity function that invents an
     id for a file it cannot read would hand a wrong one to the callers that
@@ -874,21 +883,46 @@ def _new_comment_anchor(
     line_start: int | None,
     line_end: int | None,
     parent_id: int | None,
+    selected: str | None,
+    occurrence: int | None,
+    version: str | None,
 ) -> dict:
-    """Where a new comment goes: its thread, lines and block, as stored.
+    """Where a new comment goes: its thread, lines, block and range, as stored.
+
+    The lines count in *version*, the one the author was reading (DR-31), and
+    the anchor is taken from it: the file may have been edited since the page
+    was opened.  With no version, or one no longer kept, that is the file on
+    disk.  The thread is the one on the block that shows the comment now.
 
     A reply to a detached comment takes its parent's anchor (DR-26).  The two
     are about the same lost text, so they have to be placed together from then
     on, and a line given with such a reply has nothing to say about it.  Every
     other comment needs its lines.
     """
+    try:
+        on_disk = target.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        on_disk = None
+    base = get_snapshot(conn, version) if version else None
+    if base is None:
+        base = on_disk
     anchor = {}
-    if line_start is not None:
-        anchor = _block_anchor_for_new_comment(target, line_start)
+    if line_start is not None and base is not None:
+        anchor = _block_anchor_for_new_comment(
+            target, base, line_start, selected, occurrence
+        )
+    shown_on = anchor.get("block_id")
+    if shown_on:
+        anchor["base_version"] = save_snapshot(conn, base)
+        if base != on_disk:
+            block, _ = _finder_for(conn, target).find(
+                {"id": None, "quote": selected, **anchor}
+            )
+            shown_on = block and block["block_id"]
     thread_on = _parent_for_new_comment(
         conn,
         explicit=parent_id,
-        block_id=anchor.get("block_id"),
+        block_id=shown_on,
         path=path,
         target=target,
     )
@@ -900,6 +934,7 @@ def _new_comment_anchor(
                 **{column: parent[column] for column in (
                     "line_start", "line_end", "anchor_commit", "block_id",
                     "block_offset", "block_context", "anchor_text",
+                    "base_version", "range_start", "range_end",
                 )},
             }
     if line_start is None or line_end is None:
@@ -912,7 +947,7 @@ def _new_comment_anchor(
         "parent_id": thread_on,
         "line_start": line_start,
         "line_end": line_end,
-        "anchor_commit": _git_head_if_clean(target),
+        "anchor_commit": _git_head_if_clean(target) if base == on_disk else None,
         **anchor,
     }
 
@@ -1036,8 +1071,8 @@ async def index(request: Request):
 
 # Keys of build_view_payload() that /api/source exposes; `blocks` is omitted
 # because the client renders them through its own warm runtime (#447).
-API_SOURCE_KEYS = ("path", "file_id", "source", "toc", "comments_by_block",
-                   "detached_comments")
+API_SOURCE_KEYS = ("path", "file_id", "version", "source", "toc",
+                   "comments_by_block", "detached_comments")
 
 
 def build_view_payload(path: str) -> dict:
@@ -1045,6 +1080,9 @@ def build_view_payload(path: str) -> dict:
 
     Single source of truth shared by ``/view`` (server-side render) and
     ``/api/source`` (SPA soft navigation, #447) so the two cannot drift.
+
+    The text is kept as a snapshot, and its ``version`` goes to the page, which
+    sends it back with a comment (DR-31).
     """
     file_path = _resolve_typed_file(path, REVIEW_EXTS)
     source = file_path.read_text(encoding="utf-8", errors="replace")
@@ -1057,6 +1095,7 @@ def build_view_payload(path: str) -> dict:
 
     conn = _conn()
     try:
+        version = save_snapshot(conn, source)
         comments, group_of = _placed_comments(
             conn, path, file_path, blocks, len(source.splitlines())
         )
@@ -1104,6 +1143,7 @@ def build_view_payload(path: str) -> dict:
     return {
         "path": path,
         "file_id": fid,
+        "version": version,
         "source": source,
         "toc": toc,
         "comments_by_block": comments_by_block,
@@ -1201,6 +1241,8 @@ async def add_comment(
     parent_id: int | None = Form(None),
     # Not named ``quote``: that would shadow urllib's quote() in the redirect.
     selected: str | None = Form(None, alias="quote"),
+    quote_occurrence: int | None = Form(None),
+    version: str | None = Form(None),
 ):
     """Create a comment (or reply) and redirect back to the file view."""
     target = _resolve_typed_file(path, REVIEW_EXTS)  # validate path is inside source root
@@ -1221,6 +1263,9 @@ async def add_comment(
                 line_start=line_start,
                 line_end=line_end,
                 parent_id=parent_id,
+                selected=selected,
+                occurrence=quote_occurrence,
+                version=version,
             ),
         )
     finally:
@@ -1300,6 +1345,8 @@ class _CommentCreate(BaseModel):
     body: str
     parent_id: int | None = None
     quote: str | None = None
+    quote_occurrence: int | None = None
+    version: str | None = None
 
 
 @app.post("/api/comments", status_code=201)
@@ -1323,6 +1370,9 @@ async def api_post_comment(payload: _CommentCreate, request: Request):
                 line_start=payload.line_start,
                 line_end=payload.line_end,
                 parent_id=payload.parent_id,
+                selected=selected,
+                occurrence=payload.quote_occurrence,
+                version=payload.version,
             ),
         )
     finally:
