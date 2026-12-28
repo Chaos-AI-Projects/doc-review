@@ -8920,9 +8920,7 @@ class TestDetachedSection:
         app_js = detached.get("/static/app.js").text
         swap = app_js[app_js.index("function applyDocument("):]
         swap = swap[:swap.index("function restoreScroll(")]
-        assert "drawDetached(data.detached_comments)" in swap
-        assert swap.index("currentPath = data.path") < swap.index("drawDetached(")
-        assert 'setEmbeddedJson("detached-data", data.detached_comments)' in swap
+        assert swap.index("currentPath = data.path") < swap.index("applyComments(data)")
         assert 'drawDetached(JSON.parse(' in app_js
 
     def test_app_js_takes_every_card_from_comment_card_js(self, detached):
@@ -10308,3 +10306,49 @@ class TestAcrossBlocks:
         self._post(3, 5, quote="is. The server", quote_first="is.", quote_last="The server")
         first, both = self._listed(self.DOC.replace("says what", "says\n\nwhat", 1))
         assert (first["line_start"], both["line_start"]) == (3, 5)
+
+
+class TestChangeWithoutReload:
+    """The page's own script changes comments in place (DR-41).
+
+    With JavaScript off the browser posts the same forms, and is redirected.
+    """
+
+    JSON = {"Accept": "application/json"}
+
+    def _post(self, client, url, headers=None, **data):
+        return client.post(
+            url, data={"path": "test.md", **data}, headers=headers, follow_redirects=False
+        )
+
+    def _add(self, client, headers=None):
+        return self._post(client, "/comment", headers, file_id="f", line_start=1,
+                          line_end=1, body="hello")
+
+    def test_each_change_answers_with_the_document(self, client):
+        def answer(resp):
+            assert resp.status_code == 200, resp.text
+            assert resp.headers["cache-control"] == "no-store"
+            assert resp.json() == client.get("/api/source?path=test.md").json()
+            [comment] = resp.json()["comments_by_block"]["1"]
+            return comment
+
+        added = answer(self._add(client, self.JSON))
+        assert (added["body"], added["resolved"]) == ("hello", 0)
+        url = f"/comment/{added['id']}"
+        assert answer(self._post(client, url + "/resolve", self.JSON))["resolved"] == 1
+        assert answer(self._post(client, url + "/unresolve", self.JSON))["resolved"] == 0
+
+    def test_a_plain_form_is_redirected(self, client):
+        # What a browser sends with a form.
+        plain = {"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"}
+        added = self._add(client, plain)
+        assert (added.status_code, added.headers["location"]) == (
+            303, "/view?path=test.md#L1")
+        for action in ("resolve", "unresolve"):
+            done = self._post(client, f"/comment/1/{action}", plain)
+            assert (done.status_code, done.headers["location"]) == (303, "/view?path=test.md")
+
+    def test_an_unknown_comment_is_still_404(self, client):
+        for action in ("resolve", "unresolve"):
+            assert self._post(client, f"/comment/99/{action}", self.JSON).status_code == 404

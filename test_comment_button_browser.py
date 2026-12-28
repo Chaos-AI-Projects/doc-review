@@ -6,7 +6,6 @@ page the way a reader does, because the traps are in the order of the events.
 
 import json
 import shutil
-import time
 
 import pytest
 
@@ -164,9 +163,7 @@ class Reader:
         import httpx
 
         self.page.send("Input.insertText", {"text": body})
-        self.page._events.clear()
-        self.page.evaluate("document.querySelector('form.comment-form').requestSubmit()")
-        self.page.wait_event("Page.loadEventFired", time.monotonic() + self.page.timeout)
+        self.page.submit("form.comment-form")
         listed = httpx.get(self.site + "/api/comments", params={"path": self.path}).json()
         return next(c for c in listed if c["body"] == body)
 
@@ -335,7 +332,6 @@ def test_a_comment_across_blocks_is_answered_from_its_card(reader):
     answer = reader.post("answered")
     assert answer["parent_id"] == parent["id"]
     assert answer["range_text"] == parent["range_text"]
-    assert reader.page.evaluate("location.hash") == "#L3"
 
 
 def test_the_form_brings_back_a_hidden_column(reader):
@@ -414,6 +410,9 @@ def test_a_phone_panel_is_below_the_selection_and_closes(phone):
     })()"""
     assert phone.page.evaluate(where) == "L11"
     phone.post("on both")
+    assert phone.page.cards(".inline-comments") == ["on both"], "what was just posted"
+    phone.tap(phone.point(11, 2))
+    assert phone.page.evaluate(where) is None
 
     phone.tap(phone.point(3, 2))
     assert phone.page.evaluate(where) is None, "that is not highlighted"

@@ -94,6 +94,17 @@ class Page(Browser):
     def click(self, selector):
         self.evaluate("document.querySelector(%s).click()" % json.dumps(selector))
 
+    def submit(self, form):
+        """Post a comment form, and wait until the page has drawn the answer."""
+        assert self.evaluate("""new Promise((done) => {
+            const form = document.querySelector(%s);
+            let tries = 250;
+            const look = () => !form.isConnected ? done(true)
+                : tries-- ? setTimeout(look, 20) : done(false);
+            form.requestSubmit();
+            look();
+        })""" % json.dumps(form)), "the form is still there"
+
     def cards(self, where):
         return self.evaluate(CARDS % where)
 

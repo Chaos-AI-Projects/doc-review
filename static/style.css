@@ -890,6 +890,12 @@ mark.comment-active { box-shadow: 0 0 0 2px var(--warn-rule); }
 }
 .comment-form button[type="submit"] { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
 .cancel-btn { background: var(--surface); color: var(--fg); }
+.unsent {
+    position: fixed; inset: auto 1rem 1rem auto; z-index: 1100; width: min(26rem, 100% - 2rem);
+    max-height: calc(100% - 2rem); overflow: auto; padding: .75rem; border-radius: 6px;
+    background: var(--surface); border: 2px solid var(--warn-rule);
+}
+.form-error { color: var(--warn-fg); font-size: .85rem; margin-top: .35rem; }
 
 /* ── Inline comments (mobile) ── */
 .inline-comments {

@@ -1568,12 +1568,27 @@ async def api_source(path: str = Query(...)):
     re-boot the Pyodide runtime).  ``blocks`` are deliberately omitted: the
     client renders them through its already-warm runtime.
     """
+    return _source_response(path)
+
+
+def _source_response(path: str) -> JSONResponse:
     payload = build_view_payload(path)
     resp = JSONResponse(
         content={k: payload[k] for k in API_SOURCE_KEYS}
     )
     resp.headers["Cache-Control"] = "no-store"
     return resp
+
+
+def _changed(request: Request, path: str, fragment: str = "") -> JSONResponse | RedirectResponse:
+    """What a form route answers once the comments of *path* have changed.
+
+    The page's script asks for JSON and draws the comments in place (DR-41).  A
+    form posted by the browser itself goes back to the file view.
+    """
+    if "application/json" in request.headers.get("accept", ""):
+        return _source_response(path)
+    return RedirectResponse(url=f"/view?path={quote(path)}{fragment}", status_code=303)
 
 
 @app.post("/comment")
@@ -1594,7 +1609,7 @@ async def add_comment(
     quote_last: str | None = Form(None),
     version: str | None = Form(None),
 ):
-    """Create a comment (or reply) and redirect back to the file view."""
+    """Create a comment (or reply)."""
     target = _resolve_typed_file(path, REVIEW_EXTS)  # validate path is inside source root
     selected = _quote_for_new_comment(selected)
     conn = _conn()
@@ -1624,14 +1639,11 @@ async def add_comment(
         conn.close()
     # Only a reply to a detached comment is posted without a line.
     fragment = "detached-comments" if line_start is None else f"L{line_start}"
-    return RedirectResponse(
-        url=f"/view?path={quote(path)}#{fragment}",
-        status_code=303,
-    )
+    return _changed(request, path, f"#{fragment}")
 
 
 @app.post("/comment/{comment_id}/resolve")
-async def resolve(comment_id: int, path: str = Form(...)):
+async def resolve(request: Request, comment_id: int, path: str = Form(...)):
     _resolve_typed_file(path, REVIEW_EXTS)
     _reject_unusable_comment_id(comment_id)
     conn = _conn()
@@ -1639,11 +1651,11 @@ async def resolve(comment_id: int, path: str = Form(...)):
         _reject_unknown_comment(comment_id, resolve_comment(conn, comment_id))
     finally:
         conn.close()
-    return RedirectResponse(url=f"/view?path={quote(path)}", status_code=303)
+    return _changed(request, path)
 
 
 @app.post("/comment/{comment_id}/unresolve")
-async def unresolve(comment_id: int, path: str = Form(...)):
+async def unresolve(request: Request, comment_id: int, path: str = Form(...)):
     _resolve_typed_file(path, REVIEW_EXTS)
     _reject_unusable_comment_id(comment_id)
     conn = _conn()
@@ -1651,7 +1663,7 @@ async def unresolve(comment_id: int, path: str = Form(...)):
         _reject_unknown_comment(comment_id, unresolve_comment(conn, comment_id))
     finally:
         conn.close()
-    return RedirectResponse(url=f"/view?path={quote(path)}", status_code=303)
+    return _changed(request, path)
 
 
 # ── JSON API (#435) ───────────────────────────────────────────────────

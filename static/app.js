@@ -15,12 +15,7 @@
     var quoteLogic = window.docReviewQuote;  // selection anchors (DR-7)
     var cards = window.docReviewCard;  // comment markup (DR-26)
     var pane = window.docReviewPane;  // the list of them (DR-40)
-    var resolved = window.docReviewResolved.install(window, function () {
-        drawRowComments();
-        markAllQuotes();
-        redrawDetached();
-        redrawCards();
-    });
+    var resolved = window.docReviewResolved.install(window, drawComments);
 
     /* The Files button and its panel live in static/files_panel.js (DR-14),
      * and hiding the Contents pane in static/contents_pane.js (DR-23). */
@@ -210,14 +205,49 @@
         });
     }
 
+    /* A panel with nothing left in it goes, because it has no Cancel. */
+    function dropIfEmpty(panel) {
+        if (!panel.querySelector(".comment-card, .comment-form")) panel.remove();
+    }
+
     /* The list, and the panel under a block that a phone may have open. */
     function redrawCards() {
         keepingReplyForms(listEl, drawList);
-        document.querySelectorAll(".inline-comments .block-cards").forEach(function (el) {
+        document.querySelectorAll(".inline-comments").forEach(function (panel) {
+            var el = panel.querySelector(".block-cards");
             keepingReplyForms(el, function () {
                 el.innerHTML = visibleAt(el.getAttribute("data-line")).map(cardHtml).join("");
             });
+            dropIfEmpty(panel);
         });
+    }
+
+    /* Draw every trace of the comments again.  A form is taken out and put back
+     * on the way, so the reader's cursor has to be put back too.  Drawing the
+     * highlights can move a selection to other words, and then it goes. */
+    function drawComments() {
+        var focused = document.activeElement;
+        var selection = window.getSelection();
+        var selected = selection.toString();
+        drawRowComments();
+        markAllQuotes();
+        redrawDetached();
+        redrawCards();
+        if (selection.toString() !== selected) {
+            selection.removeAllRanges();
+            hideCommentButton();
+        }
+        if (focused.isConnected) focused.focus({ preventScroll: true });
+    }
+
+    /* Show the comments in `data`, which is what /api/source answers. */
+    function applyComments(data) {
+        commentsData = data.comments_by_block;
+        detachedData = data.detached_comments;
+        // Keep the embedded blobs consistent with what is on screen.
+        setEmbeddedJson("comments-data", commentsData);
+        setEmbeddedJson("detached-data", detachedData);
+        drawComments();
     }
 
     /* Redraw the cards in `box`, keeping each open reply form and the text in it.
@@ -323,7 +353,9 @@
             box.innerHTML = "<h3>" + pane.lineLabel(anchor.startLine, anchor.endLine) +
                 "</h3>" + commentFormHtml(anchor);
         }
-        box.querySelector(".cancel-btn").addEventListener("click", function () {
+        var form = box.querySelector("form.comment-form");
+        form.querySelector(".cancel-btn").addEventListener("click", function () {
+            if (!box.contains(form)) return;  // another form has its place (DR-41)
             if (box === newCommentEl) box.innerHTML = "";
             else box.remove();
         });
@@ -449,6 +481,79 @@
         var button = e.target.closest(".reply-btn");
         if (button) openReplyForm(button);
     });
+
+    /* ── Changes without a page load (DR-41) ── */
+
+    function versionOnScreen() {
+        return formTpl.content.querySelector('[name="version"]').value;
+    }
+
+    /* The comments after a change that `form` asked for. */
+    function onChanged(data, form) {
+        var added = form.classList.contains("comment-form");
+        // The reader may have gone to another file.
+        if (data.path === currentPath) {
+            if (data.version === versionOnScreen()) {
+                applyComments(data);
+            } else if (!swapText(data)) {
+                reloadUnlessTyping(form, added);
+                return;
+            }
+        }
+        if (added || form.closest(".unsent")) closeForm(form);
+        if (data.path === currentPath && added && !narrow.matches) showNewest();
+    }
+
+    /* The comments count their lines in a text that is not the one on screen, so
+     * show that text.  Returns false when the renderer cannot. */
+    function swapText(data) {
+        var renderer = warmRenderer();
+        var top = window.scrollY;
+        if (!renderer) return false;
+        try {
+            applyDocument(renderer, data, renderer.renderBlocks(data.source, data.path));
+        } catch (err) {
+            console.warn("Swapping the text failed, falling back:", err);
+            return false;
+        }
+        window.scrollTo({ top: top });
+        if (typeof renderer.initMermaid === "function") renderer.initMermaid();
+        return true;
+    }
+
+    function closeForm(form) {
+        var panel = form.closest(".inline-comments");
+        if (form.parentNode === newCommentEl) newCommentEl.innerHTML = "";
+        else (form.closest(".unsent") || form).remove();
+        if (panel) dropIfEmpty(panel);
+    }
+
+    function reloadUnlessTyping(form, added) {
+        var typing = Array.from(document.querySelectorAll(".comment-form textarea"))
+            .some(function (text) { return !form.contains(text) && text.value.trim(); });
+        if (!typing) {
+            window.location.reload();
+            return;
+        }
+        var place = form;
+        if (added) {
+            // The text in the form is saved, so it must not look unsent.
+            place = document.createElement("div");
+            if (form.closest(".unsent")) closeForm(form);
+            else form.replaceWith(place);
+        }
+        sender.say(place, "Saved. The document changed. Reload to see it.");
+    }
+
+    /* Bring the card that was just added into the pane.  A reply in the detached
+     * section has none there. */
+    function showNewest() {
+        var newest = Math.max.apply(null, Object.values(commentsData).concat([detachedData])
+            .flat().map(function (c) { return c.id; }));
+        if (cardIn(listEl, newest)) showCards([newest]);
+    }
+
+    var sender = window.docReviewSend.install(window, onChanged);
 
     function lineEnd(row) { return Number(row.getAttribute("data-line-end")); }
 
@@ -637,31 +742,65 @@
         if (el) el.textContent = JSON.stringify(value);
     }
 
+    /* The blocks on screen that read the same as `row`. */
+    function likeRow(row) {
+        var text = row.querySelector(".line-content").textContent;
+        return Array.from(sourceBody.querySelectorAll("tr.source-line")).filter(function (r) {
+            return r.querySelector(".line-content").textContent === text;
+        });
+    }
+
+    /* A phone's panel, under the block it was opened on: `old`, copy number `copy`
+     * of that text.  If it was edited, under the one that has its line now. */
+    function putPanelBack(panel, old, copy) {
+        var box = panel.querySelector(".block-cards");
+        var line = Number(box.getAttribute("data-line"));
+        var rows = Array.from(sourceBody.querySelectorAll("tr.source-line"));
+        var row = likeRow(old)[copy] ||
+            rows.filter(function (r) {
+                return Number(r.getAttribute("data-line-start")) <= line;
+            }).pop() || rows[0];
+        if (row) {
+            row.after(panel);
+            box.setAttribute("data-line", row.getAttribute("data-line-start"));
+        } else {
+            sourceBody.appendChild(panel);
+        }
+    }
+
     function applyDocument(renderer, data, blocks) {
+        // First, because it can fail, and then the page must be as it was.
+        var rows = buildSourceRows(renderer, blocks);
         // A swap replaces the document under the deck; never present the
         // previous file's slides over the new one.
         if (presenting) exitPresentation();
-        commentsData = data.comments_by_block || {};
+        // Forms are about the file they were opened on.  The same file comes back
+        // when its text changed, and then they stay (DR-41).
+        var panel = null;
+        var panelRow = null;
+        var panelCopy = 0;
+        if (data.path === currentPath) {
+            panel = document.querySelector(".inline-comments");
+        } else {
+            [newCommentEl, listEl, detachedEl].forEach(function (el) { el.innerHTML = ""; });
+        }
         currentPath = data.path;
         currentBlocks = blocks;
         deckSpecs = null;  // the new file is a different deck (or none)
         updateHeader(renderer, data);
         hideCommentButton();
+        if (panel) {
+            panelRow = document.getElementById(
+                "L" + panel.querySelector(".block-cards").getAttribute("data-line")
+            );
+            panelCopy = likeRow(panelRow).indexOf(panelRow);
+        }
         sourceBody.innerHTML = "";
-        sourceBody.appendChild(buildSourceRows(renderer, blocks));
-        drawRowComments();
-        markAllQuotes();
-        drawDetached(data.detached_comments);
-        newCommentEl.innerHTML = "";
-        drawList();
+        sourceBody.appendChild(rows);
+        if (panel) putPanelBack(panel, panelRow, panelCopy);
+        applyComments(data);
         renderToc(renderer, data.toc);
         updateNavActive();
-        document.querySelectorAll(".inline-comments").forEach(function (el) {
-            el.remove();
-        });
-        // Keep the embedded blobs consistent with what is on screen.
-        setEmbeddedJson("comments-data", commentsData);
-        setEmbeddedJson("detached-data", data.detached_comments);
         setEmbeddedJson("current-path-data", currentPath);
         setEmbeddedJson("source-data", data.source);
         refreshPresentToggle();

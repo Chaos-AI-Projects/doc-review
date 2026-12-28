@@ -1,6 +1,7 @@
 """The version and the occurrence a comment form sends, in a real browser (DR-31)."""
 
 import json
+import time
 import shutil
 
 import pytest
@@ -43,15 +44,17 @@ def _select(page, line, start, end):
 def _submit(page, site, path):
     import httpx
 
-    page._events.clear()
     page.evaluate("""(() => {
         document.querySelector("#sidebar textarea").value = "b";
         document.querySelector("#sidebar form").requestSubmit();
     })()""")
-    import time
-    page.wait_event("Page.loadEventFired", time.monotonic() + page.timeout)
-    [comment] = httpx.get(site + "/api/comments", params={"path": path}).json()
-    return comment
+    # Asked of the server, because the page loads again when the file changed.
+    for _ in range(250):
+        comments = httpx.get(site + "/api/comments", params={"path": path}).json()
+        if comments:
+            return comments[0]
+        time.sleep(0.02)
+    raise AssertionError("the comment never arrived")
 
 
 @pytest.fixture

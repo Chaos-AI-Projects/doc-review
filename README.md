@@ -218,12 +218,13 @@ JavaScript.
 | `GET /api/blame?path=<rel>` | — | Per-line git blame for a tracked file. `404` when untracked, `502` when git does not answer. |
 | `POST /api/render` | JSON | Parse `{"source": "..."}` and return each block's `start_line` and `end_line`. |
 | `GET /api/parity-fixture` | — | The canonical fixture and expected block ranges, used to check the client renderer against the server one. |
-| `POST /comment/{id}/resolve` | form | Resolve a comment. Answers `303`. |
-| `POST /comment/{id}/unresolve` | form | Unresolve a comment. Answers `303`. |
-| `POST /comment` | form | The browser's create route. Answers `303`; prefer `POST /api/comments`. |
+| `POST /comment/{id}/resolve` | form | Resolve a comment. Answers `303`, or JSON on request. |
+| `POST /comment/{id}/unresolve` | form | Unresolve a comment. Answers `303`, or JSON on request. |
+| `POST /comment` | form | The browser's create route. Answers `303`, or JSON on request; prefer `POST /api/comments`. |
 
-The last three are form-encoded because the browser posts them, and they redirect rather than
-returning JSON. Send one a JSON body and it answers `422`, so post a form:
+The last three are form-encoded because the browser posts them, and they redirect. A request with
+`Accept: application/json` gets what `GET /api/source` answers for the file instead. The page asks
+for that, so a change does not reload it. Send one a JSON body and it answers `422`, so post a form:
 
 ```bash
 # Correct. Answers 303.
@@ -552,6 +553,7 @@ doc-review/
 │   ├── contents_pane.js # Hides the Contents pane and remembers it
 │   ├── comment_card.js # Markup of a comment and of the detached section
 │   ├── comment_pane.js # The list of comments in the Comments pane
+│   ├── comment_send.js # Posts the comment forms without a page load
 │   ├── resolved_switch.js # Hides resolved comments and remembers it
 │   ├── mermaid_init.js # Mermaid container walk, shared by review and deck
 │   └── quote_mark.js  # Selection-anchored comments: match and highlight text
@@ -576,6 +578,7 @@ doc-review/
 ├── test_comment_card.js # Comment and detached-section markup tests (node)
 ├── test_comment_pane.js # The list in the Comments pane (node)
 ├── test_pane_browser.py # The pane and the highlights, each leading to the other (Chromium)
+├── test_send_browser.py # Add, reply and resolve in place (Chromium)
 ├── test_resolved_switch.js # Which comments show, and the switch (node)
 ├── test_resolved_browser.py # The same in a real page (needs Chromium)
 ├── test_contents_pane.js # Contents pane hide and show tests (node)

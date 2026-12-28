@@ -4,7 +4,6 @@ test_comment_card.js covers the card's markup.  This answers one from the pane.
 """
 
 import shutil
-import time
 
 import pytest
 
@@ -85,10 +84,7 @@ def test_it_is_answered_from_its_card(deleted, page, phone):
     assert page.cards(pane) == ["lost two", "still here"]
     assert page.evaluate(REPLY_FORM % pane) == ["draft", "lost two", "3", "3"]
 
-    page._events.clear()
-    page.evaluate(f"document.querySelector('{pane} .block-cards form.comment-form').requestSubmit()")
-    page.wait_event("Page.loadEventFired", time.monotonic() + page.timeout)
-    assert page.evaluate("location.hash") == "#L3", "back at the block, not at the top"
+    page.submit(pane + " .block-cards form.comment-form")
     listed = httpx.get(deleted + "/api/comments", params={"path": "doc.md"}).json()
     answer = next(c for c in listed if c["body"] == "draft")
     parent = next(c for c in listed if c["body"] == "lost two")
