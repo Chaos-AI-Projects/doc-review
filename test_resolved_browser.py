@@ -29,14 +29,14 @@ DOC = (
 )
 OTHER = "# Other\n\nkappa lambda mu\n\nnu xi omicron\n"
 
-# What the reader sees: tinted rows, their markers, highlighted quotes, the
-# detached section and the switch.
+# What the reader sees: the pane, highlighted quotes, the detached section and the
+# switch.  A block with comments has no mark of its own (DR-40).
 SEEN = """(() => {
     const all = (sel, f) => Array.from(document.querySelectorAll(sel), f);
     const button = document.getElementById("resolved-toggle");
     return {
-        tinted: all("#source tr.has-comments", (r) => r.id),
-        markers: all("#source .marker-btn", (b) => b.closest("tr").id + ":" + b.textContent.trim()),
+        blocks: all(".has-comments, .marker-btn", (el) => el.className),
+        pane: all("#comment-list h3, #comment-list .comment-body", (el) => el.textContent),
         quotes: all("#source mark.comment-quote", (m) => m.textContent),
         detached: all("#detached-comments .comment-body", (b) => b.textContent),
         switch: getComputedStyle(button).display === "none" ? null : button.textContent.trim(),
@@ -139,11 +139,11 @@ def review(site, tmp_path):
 
 
 HIDDEN = {
-    "tinted": ["L3"], "markers": ["L3:1"], "quotes": ["gamma"],
+    "blocks": [], "pane": ["Line 3", "reply open"], "quotes": ["gamma"],
     "detached": ["gone open"], "switch": "Show resolved (3)",
 }
 SHOWN = {
-    "tinted": ["L3", "L5"], "markers": ["L3:2", "L5:1"],
+    "blocks": [], "pane": ["Line 3", "root done", "reply open", "Line 5", "all done"],
     "quotes": ["alpha", "gamma", "epsilon"],
     "detached": ["gone done", "gone open"], "switch": "Show resolved (3)",
 }
@@ -167,13 +167,12 @@ def test_the_switch_hides_and_shows_every_trace(review, page):
 
 def test_the_open_pane_follows_the_switch_and_keeps_the_draft(review, page):
     page.goto(review + "/view?path=doc.md")
-    page.click("#L3 .marker-btn")
     # Its root is hidden, so the reply is not indented under it.
     assert page.cards("#sidebar") == ["reply open"]
     page.click("#sidebar .reply-btn")
     page.evaluate("document.querySelector('#sidebar textarea').value = 'half a thought'")
     page.click("#resolved-toggle")
-    assert page.cards("#sidebar") == ["root done", "reply open (indented)"]
+    assert page.cards("#sidebar") == ["root done", "reply open (indented)", "all done"]
     assert page.evaluate("document.querySelector('#sidebar textarea').value") == "half a thought"
     page.click("#resolved-toggle")
     assert page.cards("#sidebar") == ["reply open"]
@@ -207,7 +206,7 @@ def test_a_phone_panel_follows_the_switch(review, page):
         "width": 400, "height": 800, "deviceScaleFactor": 1, "mobile": False,
     })
     page.goto(review + "/view?path=doc.md")
-    page.click("#L3 .marker-btn")
+    page.click("#L3 mark")
     assert page.cards(".inline-comments") == ["reply open"]
     page.click("#resolved-toggle")
     assert page.cards(".inline-comments") == ["root done", "reply open (indented)"]
@@ -215,7 +214,7 @@ def test_a_phone_panel_follows_the_switch(review, page):
 
 def test_a_soft_swap_keeps_the_choice_and_counts_the_new_file(review, page):
     """The renderer here is a stub, so the swap runs without the CDN."""
-    specs = source_row_specs(render_markdown_blocks(OTHER), None)
+    specs = source_row_specs(render_markdown_blocks(OTHER))
     page.goto(review + "/view?path=doc.md")
     page.evaluate("""window.docReviewRenderer = {
         renderBlocks: () => [], sourceRowSpecs: () => %s, tocItemSpecs: () => [],
@@ -225,19 +224,14 @@ def test_a_soft_swap_keeps_the_choice_and_counts_the_new_file(review, page):
     page.evaluate("""new Promise((done) => { const wait = () =>
         document.querySelectorAll("#source tr").length === 3 ? done() : setTimeout(wait, 20);
         wait(); })""")
-    hidden = {"tinted": ["L5"], "markers": ["L5:1"], "quotes": [], "detached": [],
-              "switch": "Show resolved (1)"}
+    hidden = {"blocks": [], "pane": ["Line 5", "other open"], "quotes": ["nu xi omicron"],
+              "detached": [], "switch": "Show resolved (1)"}
     assert page.seen() == hidden
     page.click("#resolved-toggle")
     assert page.seen() == {
-        **hidden, "tinted": ["L3", "L5"], "markers": ["L3:1", "L5:1"],
-        "quotes": ["lambda"],
+        **hidden, "pane": ["Line 3", "other done", "Line 5", "other open"],
+        "quotes": ["lambda", "nu xi omicron"],
     }
-    # A marker drawn by the script opens its block, like the server's.
-    assert page.evaluate("document.querySelector('#L5 .marker-btn').title") == "1 comment(s)"
-    page.click("#L5 .marker-btn")
-    assert page.evaluate("document.querySelector('#sidebar h3').textContent") == "Line 5"
-    assert page.cards("#sidebar") == ["other open"]
     # Resolving from here answers for the file swapped in.
     assert page.evaluate(
         "document.querySelector('#sidebar .comment-actions [name=path]').value"

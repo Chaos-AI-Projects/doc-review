@@ -48,7 +48,12 @@ PLACE_WORDS = 8
 
 
 def _page_texts(page: str) -> list[str]:
-    """The text that the html *page* shows, cut at each tag."""
+    """The text that the html *page* shows, cut at each tag.
+
+    A diagram shows none: it is drawn from its text, and static/quote_mark.js
+    neither selects nor highlights anything in it.
+    """
+    page = re.sub(r'(<div class="mermaid">).*?(?=</div>)', r"\1", page, flags=re.DOTALL)
     return [html.unescape(text) for text in re.split(r"<[^>]*>", page)]
 
 

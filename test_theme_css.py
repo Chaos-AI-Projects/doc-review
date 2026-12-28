@@ -86,7 +86,7 @@ class TestPalette:
         which is white in every deck theme.
         """
         allowed = {
-            ".marker-btn", '.comment-form button[type="submit"]',
+            '.comment-form button[type="submit"]',
             ".presentation-control", ".view-toggle",
             ".presentation .slide .mermaid",
             ".presentation.theme-default .slide .mermaid",

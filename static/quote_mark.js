@@ -1,7 +1,8 @@
 /* doc-review — selection-anchored comments (DR-7).
  *
  * A comment can carry a `quote`: the text the reviewer selected, in one block or
- * across several (DR-36).  A comment without one is on the whole block.
+ * across several (DR-36).  A comment without one is on the whole block, and all
+ * of the block's text is highlighted (DR-40).
  *
  * What is highlighted comes from the server, as the `marks` of each comment
  * (DR-34).  A mark names a text on a block, and which copy of it.  One with
@@ -99,17 +100,24 @@
     /* The marks of the comments on screen (DR-29 hides the resolved ones before
      * they get here), by the line of the block each is on.  That is not always
      * the block with the card: a paragraph that was split has marks in both
-     * halves.  Two comments on the same words draw one mark. */
+     * halves.  Two comments on the same words draw one mark, and its `comments`
+     * has the id of each.  The longest text is drawn first, so that a mark on
+     * some words of it is inside it, and a click on them finds that one. */
     function marksByLine(comments) {
         var byLine = {};
         var seen = {};
         comments.forEach(function (c) {
             c.marks.forEach(function (m) {
                 var key = JSON.stringify([m.line, m.text, m.copy, m.gap]);
-                if (seen[key]) return;
-                seen[key] = true;
-                (byLine[m.line] = byLine[m.line] || []).push(m);
+                if (!seen[key]) {
+                    seen[key] = Object.assign({ comments: [] }, m);
+                    (byLine[m.line] = byLine[m.line] || []).push(seen[key]);
+                }
+                seen[key].comments.push(c.id);
             });
+        });
+        Object.values(byLine).forEach(function (marks) {
+            marks.sort(function (a, b) { return b.text.length - a.text.length; });
         });
         return byLine;
     }
@@ -202,6 +210,7 @@
         if (mark.text && !segs.length) return;
         var gap = doc.createElement("span");
         gap.className = "comment-gap";
+        gap.setAttribute("data-comments", mark.comments.join(" "));
         gap.title = GAP_TITLE;
         gap.setAttribute("role", "img");
         gap.setAttribute("aria-label", GAP_TITLE);
@@ -246,6 +255,7 @@
                 var mid = segs[s].start > 0 ? t.splitText(segs[s].start) : t;
                 var wrap = doc.createElement("mark");
                 wrap.className = "comment-quote";
+                wrap.setAttribute("data-comments", marks[q].comments.join(" "));
                 mid.parentNode.insertBefore(wrap, mid);
                 wrap.appendChild(mid);
             }

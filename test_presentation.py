@@ -210,18 +210,16 @@ class TestAnchorParity:
     identical comment anchor — in review mode and in presentation mode.
     """
 
-    COMMENTS = {7: [{"id": 1, "body": "on the title"}], 15: [{"id": 2}, {"id": 3}]}
-
     def test_every_slide_row_is_the_review_row_verbatim(self, marp_blocks):
-        review = {r["id"]: r for r in source_row_specs(marp_blocks, self.COMMENTS)}
-        for row in _rows(slide_specs(marp_blocks, self.COMMENTS)):
+        review = {r["id"]: r for r in source_row_specs(marp_blocks)}
+        for row in _rows(slide_specs(marp_blocks)):
             assert row == review[row["id"]], (
                 f"block {row['id']} renders differently in presentation mode"
             )
 
     def test_line_ranges_are_identical_in_both_modes(self, marp_blocks):
-        review = source_row_specs(marp_blocks, self.COMMENTS)
-        presented = _rows(slide_specs(marp_blocks, self.COMMENTS))
+        review = source_row_specs(marp_blocks)
+        presented = _rows(slide_specs(marp_blocks))
         review_ranges = {(r["startLine"], r["endLine"]) for r in review}
         presented_ranges = {(r["startLine"], r["endLine"]) for r in presented}
         # Presentation mode drops only the delimiters and metadata; every range
@@ -232,25 +230,16 @@ class TestAnchorParity:
     def test_a_comment_resolves_to_the_same_block_in_both_modes(self, marp_blocks):
         """A comment made in review mode must still belong to that block after a
         mode flip — the contract the 2026-07-22 comment-loss incident broke."""
-        review = {r["id"]: r for r in source_row_specs(marp_blocks, self.COMMENTS)}
-        presented = {r["id"]: r for r in _rows(slide_specs(marp_blocks, self.COMMENTS))}
+        review = {r["id"]: r for r in source_row_specs(marp_blocks)}
+        presented = {r["id"]: r for r in _rows(slide_specs(marp_blocks))}
 
-        for anchor, count in (("L7", 1), ("L15", 2)):
-            assert presented[anchor]["commentCount"] == count
-            assert presented[anchor]["commentCount"] == review[anchor]["commentCount"]
+        for anchor in ("L7", "L15"):
             assert presented[anchor]["startLine"] == review[anchor]["startLine"]
             assert presented[anchor]["endLine"] == review[anchor]["endLine"]
 
     def test_anchor_ids_are_still_the_block_start_line(self, marp_blocks):
-        for row in _rows(slide_specs(marp_blocks, self.COMMENTS)):
+        for row in _rows(slide_specs(marp_blocks)):
             assert row["id"] == f"L{row['startLine']}"
-
-    def test_comment_markers_survive_json_string_keys(self, marp_blocks):
-        """The client gets `comments_by_block` back from JSON with str keys."""
-        as_str = {str(k): v for k, v in self.COMMENTS.items()}
-        assert slide_specs(marp_blocks, as_str) == slide_specs(
-            marp_blocks, self.COMMENTS
-        )
 
 
 class TestAvailabilityIsMetadataGated:
@@ -264,41 +253,41 @@ class TestAvailabilityIsMetadataGated:
     """
 
     def test_a_declared_deck_offers_presentation_mode(self, marp_blocks):
-        assert presentation_specs(marp_blocks, None, MARP_DOC)["available"] is True
+        assert presentation_specs(marp_blocks, MARP_DOC)["available"] is True
 
     def test_multi_slide_document_without_front_matter_does_not(self):
         """The dropped fallback.  The document still *groups* into slides — it
         simply is not offered, because nothing declared it a presentation."""
         source = "# One\n\n---\n\n# Two\n"
         blocks = render_markdown_blocks(source)
-        specs = presentation_specs(blocks, None, source)
+        specs = presentation_specs(blocks, source)
         assert len(specs["slides"]) == 2
         assert specs["available"] is False
 
     def test_ordinary_document_does_not_offer_presentation_mode(self, plain_blocks):
-        assert presentation_specs(plain_blocks, None, PLAIN_DOC)["available"] is False
+        assert presentation_specs(plain_blocks, PLAIN_DOC)["available"] is False
 
     def test_front_matter_without_a_marp_directive_does_not(self):
         """Metadata alone is not a declaration; the directive is."""
         source = "---\ntitle: Notes\n---\n\n# One\n\n---\n\n# Two\n"
         blocks = render_markdown_blocks(source)
-        assert presentation_specs(blocks, None, source)["available"] is False
+        assert presentation_specs(blocks, source)["available"] is False
 
     def test_marp_false_does_not(self):
         source = "---\nmarp: false\n---\n\n# One\n\n---\n\n# Two\n"
         blocks = render_markdown_blocks(source)
-        assert presentation_specs(blocks, None, source)["available"] is False
+        assert presentation_specs(blocks, source)["available"] is False
 
     def test_the_declaration_is_case_insensitive(self):
         source = "---\nmarp: True\n---\n\n# One\n"
         blocks = render_markdown_blocks(source)
-        assert presentation_specs(blocks, None, source)["available"] is True
+        assert presentation_specs(blocks, source)["available"] is True
 
     def test_a_declared_single_slide_deck_is_still_offered(self):
         """The author said it is a deck; a one-slide deck is their call."""
         source = "---\nmarp: true\n---\n\n# Only one\n"
         blocks = render_markdown_blocks(source)
-        specs = presentation_specs(blocks, None, source)
+        specs = presentation_specs(blocks, source)
         assert len(specs["slides"]) == 1
         assert specs["available"] is True
 
@@ -308,24 +297,24 @@ class TestAvailabilityIsMetadataGated:
         Present button would be dead (``enterPresentation`` bails on an empty
         deck)."""
         source = "---\nmarp: true\n---\n"
-        specs = presentation_specs(render_markdown_blocks(source), None, source)
+        specs = presentation_specs(render_markdown_blocks(source), source)
         assert specs["slides"] == []
         assert specs["available"] is False
 
 
 class TestPresentationSpecs:
     def test_theme_comes_from_the_front_matter(self, marp_blocks):
-        assert presentation_specs(marp_blocks, None, MARP_DOC)["theme"] == "default"
+        assert presentation_specs(marp_blocks, MARP_DOC)["theme"] == "default"
 
     def test_theme_falls_back_when_undeclared(self, plain_blocks):
-        assert presentation_specs(plain_blocks, None, PLAIN_DOC)["theme"] == "default"
+        assert presentation_specs(plain_blocks, PLAIN_DOC)["theme"] == "default"
 
     def test_theme_is_constrained_to_a_known_set(self):
         """The theme lands in a CSS class name; an arbitrary front-matter string
         must not get there."""
         source = "---\nmarp: true\ntheme: ../../evil \"x\n---\n\n# T\n"
         blocks = render_markdown_blocks(source)
-        assert presentation_specs(blocks, None, source)["theme"] == "default"
+        assert presentation_specs(blocks, source)["theme"] == "default"
 
     @pytest.mark.parametrize("theme", [
         "default", "gaia", "uncover",  # pre-DR-2 decks must keep their theme
@@ -335,19 +324,16 @@ class TestPresentationSpecs:
         source = f"---\nmarp: true\ntheme: {theme}\n---\n\n# T\n"
         blocks = render_markdown_blocks(source)
         assert theme in PRESENTATION_THEMES
-        assert presentation_specs(blocks, None, source)["theme"] == theme
+        assert presentation_specs(blocks, source)["theme"] == theme
 
     def test_paginate_is_a_boolean(self, marp_blocks):
-        assert presentation_specs(marp_blocks, None, MARP_DOC)["paginate"] is True
+        assert presentation_specs(marp_blocks, MARP_DOC)["paginate"] is True
 
     def test_paginate_defaults_off(self, plain_blocks):
-        assert presentation_specs(plain_blocks, None, PLAIN_DOC)["paginate"] is False
+        assert presentation_specs(plain_blocks, PLAIN_DOC)["paginate"] is False
 
     def test_slides_match_the_slide_builder(self, marp_blocks):
-        comments = {7: [{"id": 1}]}
-        assert presentation_specs(marp_blocks, comments, MARP_DOC)[
-            "slides"
-        ] == slide_specs(marp_blocks, comments)
+        assert presentation_specs(marp_blocks, MARP_DOC)["slides"] == slide_specs(marp_blocks)
 
 
 class TestReviewModeIsUnchanged:
@@ -369,14 +355,12 @@ class TestReviewModeIsUnchanged:
         ]
 
     def test_plain_document_row_specs_are_untouched(self, plain_blocks):
-        assert source_row_specs(plain_blocks, None)[0] == {
+        assert source_row_specs(plain_blocks)[0] == {
             "id": "L1",
-            "rowClass": "source-line",
             "startLine": 1,
             "endLine": 1,
             "label": "1",
             "html": "<h1>Title</h1>",
-            "commentCount": 0,
         }
 
     def test_a_lone_thematic_break_still_renders_in_review_mode(self):
@@ -399,23 +383,20 @@ class TestPyodideBridgeContract:
         return json.loads(json.dumps(fn(*json.loads(json.dumps(args)))))
 
     def test_slide_specs_survive_the_round_trip(self, marp_blocks):
-        comments = {7: [{"id": 1}]}
-        assert self._via_bridge(slide_specs, [marp_blocks, comments]) == slide_specs(
-            marp_blocks, comments
-        )
+        assert self._via_bridge(slide_specs, [marp_blocks]) == slide_specs(marp_blocks)
 
     def test_slide_specs_accept_the_js_null_defaults(self):
-        assert self._via_bridge(slide_specs, [None, None]) == []
+        assert self._via_bridge(slide_specs, [None]) == []
 
     def test_presentation_specs_survive_the_round_trip(self, marp_blocks):
         assert self._via_bridge(
-            presentation_specs, [marp_blocks, None, MARP_DOC]
-        ) == presentation_specs(marp_blocks, None, MARP_DOC)
+            presentation_specs, [marp_blocks, MARP_DOC]
+        ) == presentation_specs(marp_blocks, MARP_DOC)
 
     def test_layouts_survive_the_round_trip(self, layout_blocks):
         assert [
             slide["layout"]
-            for slide in self._via_bridge(slide_specs, [layout_blocks, None])
+            for slide in self._via_bridge(slide_specs, [layout_blocks])
         ] == EXPECTED_LAYOUTS
 
 
@@ -696,7 +677,7 @@ class TestLayoutScoping:
 
     def test_presentation_specs_carry_the_layouts(self):
         specs = presentation_specs(
-            render_markdown_blocks(LAYOUT_DOC), None, LAYOUT_DOC
+            render_markdown_blocks(LAYOUT_DOC), LAYOUT_DOC
         )
         assert [s["layout"] for s in specs["slides"]] == EXPECTED_LAYOUTS
 
@@ -850,7 +831,7 @@ class TestMermaidReachesTheDeck:
     @pytest.fixture
     def specs(self):
         blocks = render_markdown_blocks(self.MERMAID_DECK)
-        return presentation_specs(blocks, None, self.MERMAID_DECK)
+        return presentation_specs(blocks, self.MERMAID_DECK)
 
     def test_the_deck_carries_the_container_not_a_diagram(self, specs):
         html = " ".join(row["html"] for row in _rows(specs["slides"]))
@@ -1005,7 +986,7 @@ class TestTwoColumnRegions:
 
     def test_regions_survive_the_bridge(self):
         blocks = render_markdown_blocks(TWO_COLUMN_DOC)
-        via = TestPyodideBridgeContract._via_bridge(slide_specs, [blocks, None])
+        via = TestPyodideBridgeContract._via_bridge(slide_specs, [blocks])
         assert via == slide_specs(blocks)
 
     def test_a_slide_of_only_a_marker_is_not_a_blank_slide(self):
@@ -1015,7 +996,7 @@ class TestTwoColumnRegions:
 
 
 def _chrome(source):
-    return presentation_specs(render_markdown_blocks(source), None, source)["chrome"]
+    return presentation_specs(render_markdown_blocks(source), source)["chrome"]
 
 
 class TestSlideChrome:
@@ -1087,10 +1068,10 @@ class TestSlideChrome:
         """Chrome is a frame, not content: the slides are what they were."""
         source = "---\nmarp: true\ntitle: T\n---\n\n# Hello\n\n---\n\nbody\n"
         blocks = render_markdown_blocks(source)
-        assert presentation_specs(blocks, None, source)["slides"] == slide_specs(blocks)
+        assert presentation_specs(blocks, source)["slides"] == slide_specs(blocks)
 
     def test_the_chrome_survives_the_bridge(self):
         source = "---\nmarp: true\nfooter: f\n---\n\n# Hello\n"
         blocks = render_markdown_blocks(source)
-        via = TestPyodideBridgeContract._via_bridge(presentation_specs, [blocks, None, source])
+        via = TestPyodideBridgeContract._via_bridge(presentation_specs, [blocks, source])
         assert via["chrome"] == {"header": "Hello", "footer": "f"}

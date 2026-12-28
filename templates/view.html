@@ -70,16 +70,10 @@
         <table class="source-lines" id="source">
             <tbody>
             {% for spec in row_specs %}
-            <tr id="{{ spec.id }}" class="{{ spec.rowClass }}" data-line-start="{{ spec.startLine }}" data-line-end="{{ spec.endLine }}">
+            <tr id="{{ spec.id }}" class="source-line" data-line-start="{{ spec.startLine }}" data-line-end="{{ spec.endLine }}">
                 <td class="line-num" data-line-start="{{ spec.startLine }}" data-line-end="{{ spec.endLine }}">{{ spec.label }}</td>
                 <td class="line-content" data-line-start="{{ spec.startLine }}" data-line-end="{{ spec.endLine }}">{{ spec.html | safe }}</td>
-                <td class="line-marker">
-                    {% if spec.commentCount %}
-                    <button class="marker-btn" data-line-start="{{ spec.startLine }}" data-line-end="{{ spec.endLine }}" title="{{ spec.commentCount }} comment(s)">
-                        {{ spec.commentCount }}
-                    </button>
-                    {% endif %}
-                </td>
+                <td class="line-marker"></td>
             </tr>
             {% endfor %}
             </tbody>
@@ -88,9 +82,10 @@
 
         <!-- Comment sidebar (desktop) / inline panel (mobile) -->
         <aside class="comment-sidebar" id="sidebar">
-            <div id="sidebar-content">
-                <p class="sidebar-hint">Select text to comment on it.</p>
-            </div>
+            {# DR-40: the form for a new comment, and below it every open comment.
+               Both are filled by app.js. #}
+            <div id="new-comment"></div>
+            <div id="comment-list"></div>
         </aside>
     </div>
 </div>
@@ -147,6 +142,7 @@
 <script src="/static/quote_mark.js?v={{ static_version('quote_mark.js') }}"></script>
 <script src="/static/comment_button.js?v={{ static_version('comment_button.js') }}"></script>
 <script src="/static/comment_card.js?v={{ static_version('comment_card.js') }}"></script>
+<script src="/static/comment_pane.js?v={{ static_version('comment_pane.js') }}"></script>
 <script src="/static/resolved_switch.js?v={{ static_version('resolved_switch.js') }}"></script>
 <script src="/static/files_panel.js?v={{ static_version('files_panel.js') }}"></script>
 <script src="/static/app.js?v={{ static_version('app.js') }}"></script>
@@ -252,8 +248,7 @@ async function initPyodideRenderer() {
         window.docReviewRenderer = {
             renderBlocks,
             initMermaid,
-            sourceRowSpecs: (blocks, commentsByBlock) =>
-                callSpecBuilder('source_row_specs', [blocks || null, commentsByBlock || null]),
+            sourceRowSpecs: (blocks) => callSpecBuilder('source_row_specs', [blocks || null]),
             tocItemSpecs: (toc) => callSpecBuilder('toc_item_specs', [toc || null]),
             // Only the two fields the builder reads — passing the whole payload
             // would ship the entire document across the bridge on every swap.
@@ -263,8 +258,8 @@ async function initPyodideRenderer() {
             // Slides are a grouping of the SAME row specs review mode uses, so
             // a block keeps its line range — and its comment anchor — across a
             // mode flip (#452).
-            presentationSpecs: (blocks, commentsByBlock, source) => callSpecBuilder(
-                'presentation_specs', [blocks || null, commentsByBlock || null, source || '']
+            presentationSpecs: (blocks, source) => callSpecBuilder(
+                'presentation_specs', [blocks || null, source || '']
             ),
         };
 

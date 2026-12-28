@@ -2389,7 +2389,7 @@ class TestSpaClientNavigation:
         # The same two calls the page's createRuntime makes, through the same
         # json.dumps -- plain dicts on the Python side either way.
         blocks = json.loads(json.dumps(render_markdown_blocks(source, None)))
-        specs = json.loads(json.dumps(presentation_specs(blocks, {}, source)))
+        specs = json.loads(json.dumps(presentation_specs(blocks, source)))
 
         assert specs["available"], (
             "static/talk.md does not declare itself presentable, so the "
@@ -2545,9 +2545,9 @@ class TestSpecBuilderParity:
         orig_toc = server.toc_item_specs
         orig_header = server.header_fields
 
-        def row_spy(blocks, comments_by_block=None):
+        def row_spy(blocks):
             row_calls.append(blocks)
-            return orig_rows(blocks, comments_by_block)
+            return orig_rows(blocks)
 
         def toc_spy(toc):
             toc_calls.append(toc)
@@ -2576,18 +2576,15 @@ class TestSpecBuilderParity:
         assert resp.json()["source"] == Path(view_specs.__file__).read_text()
 
     def test_rendered_rows_match_the_builder_specs(self, client):
-        """Every id/class/label in the served HTML comes from the specs."""
+        """Every id/line/label in the served HTML comes from the specs."""
         import server
 
         payload = server.build_view_payload("test.md")
-        specs = server.source_row_specs(
-            payload["blocks"], payload["comments_by_block"]
-        )
+        specs = server.source_row_specs(payload["blocks"])
         html = client.get("/view?path=test.md").text
         assert specs, "fixture must produce rows"
         for spec in specs:
             assert f'id="{spec["id"]}"' in html
-            assert f'class="{spec["rowClass"]}"' in html
             assert f'data-line-start="{spec["startLine"]}"' in html
             assert f'data-line-end="{spec["endLine"]}"' in html
 
@@ -3941,7 +3938,7 @@ class TestPresentationRoundTwo:
 
         payload = server.build_view_payload("deck.md")
         specs = view_specs.presentation_specs(
-            payload["blocks"], None, payload["source"]
+            payload["blocks"], payload["source"]
         )
         assert specs["available"] is True
 
@@ -3954,7 +3951,7 @@ class TestPresentationRoundTwo:
 
         payload = server.build_view_payload("notes.md")
         specs = view_specs.presentation_specs(
-            payload["blocks"], None, payload["source"]
+            payload["blocks"], payload["source"]
         )
         assert len(specs["slides"]) == 2
         assert specs["available"] is False
@@ -4089,7 +4086,7 @@ class TestPerSlideLayouts:
 
         payload = server.build_view_payload("deck.md")
         specs = view_specs.presentation_specs(
-            payload["blocks"], None, payload["source"]
+            payload["blocks"], payload["source"]
         )
         assert [s["layout"] for s in specs["slides"]] == ["title"]
         html = " ".join(
@@ -8905,13 +8902,12 @@ class TestDetachedSection:
             rf'id="{element_id}"[^>]*>(.*?)</script>', html, re.DOTALL
         ).group(1))
 
-    def test_first_render_carries_the_section_and_marks_no_block(self, detached):
+    def test_first_render_carries_the_section(self, detached):
         html = detached.get("/view?path=doc.md").text
         assert [c["body"] for c in self._json(html, "detached-data")] == [
             "about the target"
         ]
         assert list(self._json(html, "comments-data")) == ["3"]
-        assert html.count('class="marker-btn"') == 1
         assert html.index('id="detached-comments"') < html.index('id="source"')
 
     def test_soft_navigation_carries_it_too(self, detached):
@@ -8979,6 +8975,13 @@ class TestDetachedSection:
     def test_comment_card_behavior(self):
         result = subprocess.run(
             ["node", str(Path(__file__).parent / "test_comment_card.js")],
+            capture_output=True, text=True, timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+
+    def test_comment_pane_behavior(self):
+        result = subprocess.run(
+            ["node", str(Path(__file__).parent / "test_comment_pane.js")],
             capture_output=True, text=True, timeout=30,
         )
         assert result.returncode == 0, result.stderr
@@ -9781,11 +9784,30 @@ class TestMarks:
             for c in sorted(listed, key=lambda c: c["id"])
         ]
 
-    def test_a_comment_on_an_unchanged_block_marks_nothing(self):
-        """Its marker says so already, and it would paint every block he commented on."""
+    def test_a_comment_on_a_whole_block_marks_all_of_its_text(self):
+        """DR-40: nothing else on the page says that the block has a comment."""
         self._post()
+        assert self._marks() == [[(5, self.TEXT[:-1], 0, False)]]
+        assert self._marks("New.\n\n" + self.DOC) == [[(7, self.TEXT[:-1], 0, False)]]
+
+    @pytest.mark.parametrize("block, shown", [
+        ("...", "..."), ("\U0001f389 \U0001f389", "\U0001f389 \U0001f389"), ("```\n{}\n```", "{}"),
+    ])
+    def test_a_block_that_shows_no_word_is_marked_too(self, block, shown):
+        """A range is found by its words, and this has none."""
+        self.doc.write_text(f"Go.\n\n{block}\n")
+        self._post(line=3)
+        assert self._marks() == [[(3, shown, 0, False)]]
+
+    @pytest.mark.parametrize("block", [
+        "![a picture of the cat](cat.png)", "---", "```mermaid\ngraph TD; A-->B\n```",
+        "<!-- shows nothing -->",
+    ])
+    def test_a_block_with_no_text_has_nothing_to_mark(self, block):
+        """The page outlines it instead."""
+        self.doc.write_text(f"Go.\n\n{block}\n")
+        self._post(line=3)
         assert self._marks() == [[]]
-        assert self._marks("New.\n\n" + self.DOC) == [[]]
 
     def test_the_selected_copy_is_marked(self):
         self.doc.write_text("Go.\n\nthe cat, the dog, the end\n")
@@ -9863,14 +9885,46 @@ class TestMarks:
         self._post()
         assert self._marks(f"\n\nAll new.\n\n{self.NEXT}\n") == [[(3, "", 0, True)]]
 
-    def test_a_reply_with_no_selection_marks_nothing(self):
-        """It is about what its parent is about, which is marked already."""
+    def test_a_reply_with_no_selection_has_the_marks_of_its_parent(self):
+        """The parent can be resolved and hidden while the reply is open (DR-40)."""
         root = self._post(quote="one copy of every version")
         self._post(parent_id=root["id"])
         edited = self.TEXT.replace("one copy of every", "one good copy of every")
         first, reply = self._marks(self.DOC.replace(self.TEXT, edited))
-        assert first == [(5, "copy of every version", 0, False)]
-        assert reply == []
+        assert first == reply == [(5, "copy of every version", 0, False)]
+
+    def test_a_reply_to_a_reply_has_the_marks_of_the_one_it_answers(self):
+        """Also when that selection is too short to place it by."""
+        root = self._post(quote="one copy of every version")
+        short = self._post(parent_id=root["id"], quote="shown")
+        last = self._post(parent_id=short["id"])
+        self._post(parent_id=last["id"])
+        first, second, *others = self._marks()
+        assert first != second == [(5, "shown", 0, False)]
+        assert others == [second, second]
+
+    def test_a_reply_on_other_text_does_not_have_the_marks_of_its_parent(self):
+        root = self._post(quote="one copy")
+        self.doc.write_text(self.DOC.replace(self.TEXT, self.TEXT + " More."))
+        import sqlite3
+
+        reply = self._post()
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE comments SET parent_id = ? WHERE id = ?",
+                         (root["id"], reply["id"]))
+        conn.close()
+        assert self._marks()[1] == [(5, self.TEXT + " More", 0, False)]
+
+    def test_two_replies_that_answer_each_other_still_load(self):
+        """The routes cannot make this, but a hand-edited database can."""
+        import sqlite3
+
+        a, b = self._post(), self._post()
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE comments SET parent_id = ? WHERE id = ?", (b["id"], a["id"]))
+        conn.close()
+        whole = [(5, self.TEXT[:-1], 0, False)]
+        assert self._marks() == [whole, whole]
 
     def test_a_reply_marks_its_own_selection(self):
         root = self._post()
@@ -9953,6 +10007,22 @@ class TestMarks:
         assert self._marks(self.DOC.replace(self.TEXT, gone)) == [[
             (5, "The tool maps a", 0, False), (5, "b in every case", 0, False)]]
 
+    def test_a_reply_whose_words_are_gone_does_not_mark_the_block(self):
+        """Its parent marks what the two are about."""
+        text = "The tool maps a => b in every case so far."
+        self.doc.write_text(self.DOC.replace(self.TEXT, text))
+        root = self._post(quote="maps a => b in every case")
+        self._post(parent_id=root["id"], quote="=>")
+        gone = "The tool maps a to b in every case so far."
+        first, reply = self._marks(self.DOC.replace(self.TEXT, gone))
+        assert (first, reply) == ([(5, "b in every case", 0, False)], [])
+
+    def test_a_block_and_a_selection_of_all_of_it_draw_one_mark(self):
+        self._post()
+        self._post(quote=self.TEXT)
+        block, selection = self._marks()
+        assert block == selection
+
     def test_the_place_after_a_block_without_words(self):
         """There is nothing on the page to put it after, so it is at the start."""
         image = "![a picture of the cat](cat.png)"
@@ -9964,7 +10034,18 @@ class TestMarks:
         self._post(quote="one copy")
         self._post(line=3)
         _forget_ranges(self.db)
-        assert self._marks() == [[(5, "one copy", 0, False)], []]
+        assert self._marks() == [
+            [(5, "one copy", 0, False)], [(3, self.INTRO[:-1], 0, False)]]
+
+    def test_a_row_that_only_has_a_line_marks_nothing(self):
+        """Nothing says that the text at that line is what it was about."""
+        import sqlite3
+
+        self._post()
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE comments SET block_id = NULL")
+        conn.close()
+        assert self._marks() == [[]]
 
     def test_a_detached_comment_marks_nothing(self):
         self._post(quote="one copy")
@@ -10055,13 +10136,27 @@ class TestAcrossBlocks:
         [c] = self._listed()
         assert c["range_text"] == expected
 
-    def test_lines_across_blocks_are_marked_and_one_block_is_not(self):
+    def test_lines_across_blocks_and_of_one_are_marked(self):
         plain = {"quote": None, "quote_first": None, "quote_last": None}
         self._post(3, 5, **plain)
         self._post(7, 7, **plain)
         both, one = self._listed()
         assert [m["line"] for m in both["marks"]] == [3, 5]
-        assert one["marks"] == []
+        assert [(m["line"], m["text"]) for m in one["marks"]] == [(7, self.NEXT[:-1])]
+
+    def test_a_part_that_shows_none_of_its_words_does_not_mark_its_block(self):
+        """It ends inside an address, and the rest of that block is not in it."""
+        link = "[![](https://x.org/pic.png) the end of it](https://x.org)"
+        self.doc.write_text(f"{self.INTRO}\n\n{link}\n")
+        import sqlite3
+
+        c = self._post(1, 3, **self.PLAIN)
+        with sqlite3.connect(self.db) as conn:
+            at = self.doc.read_text().index("pic.png")
+            conn.execute("UPDATE comments SET range_end = ? WHERE id = ?", (at, c["id"]))
+        conn.close()
+        [c] = self._listed()
+        assert [m["line"] for m in c["marks"]] == [1]
 
     def test_the_ends_say_nothing_about_a_selection_in_one_block(self):
         self._post(5, 5, quote="one copy", quote_first="The", quote_last="shown")
@@ -10152,7 +10247,7 @@ class TestAcrossBlocks:
             assert reply[column] == root[column] is not None, column
         first, second = self._listed(self.DOC.replace("The closing", "That closing"))
         assert (first["edited"], second["edited"]) == (True, True)
-        assert first["marks"] and second["marks"] == []
+        assert first["marks"] and second["marks"] == first["marks"]
 
     def test_a_reply_needs_no_lines(self):
         root = self._post()
@@ -10185,7 +10280,7 @@ class TestAcrossBlocks:
         one = self._post(3, 3, **self.PLAIN)
         assert self._post(3, 5, **across)["parent_id"] == one["id"]
         first, both = self._listed()
-        assert (first["marks"], [m["line"] for m in both["marks"]]) == ([], [3, 5])
+        assert [[m["line"] for m in c["marks"]] for c in (first, both)] == [[3], [3, 5]]
         first, both = self._listed(self.DOC.replace(f"{self.INTRO}\n\n", ""))
         assert (first["deleted"], both["deleted"], both["edited"]) == (True, False, True)
         assert both["line_start"] == 3

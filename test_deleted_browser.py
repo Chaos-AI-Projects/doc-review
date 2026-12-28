@@ -54,7 +54,8 @@ def test_its_quote_is_not_marked_in_the_block_it_is_drawn_on(deleted, page):
     page.goto(deleted + "/view?path=doc.md")
     page.click("#resolved-toggle")
     seen = page.seen()
-    assert (seen["markers"], seen["detached"], seen["quotes"]) == (["L3:3"], [], [])
+    assert seen["pane"] == ["Line 3", "lost one", "lost two", "still here"]
+    assert (seen["detached"], seen["quotes"]) == ([], ["alpha beta gamma delta"])
 
 
 @pytest.mark.parametrize("phone", [False, True])
@@ -69,7 +70,8 @@ def test_it_is_answered_from_its_card(deleted, page, phone):
         })
         page.goto(deleted + "/view?path=doc.md")
     page.click("#resolved-toggle")
-    page.click("#L3 .marker-btn")
+    if phone:
+        page.click("#L3 mark")
     assert page.cards(pane) == ["lost one", "lost two (indented)", "still here"]
     # Opening a second form replaces the first.
     page.click(pane + " .reply-btn")

@@ -82,8 +82,8 @@ const createRuntime = async (sources) => {
                 "import json; json.dumps(render_markdown_blocks(_source, _doc_path))"
             ));
         },
-        presentationSpecs: (blocks, commentsByBlock, source) => {
-            pyodide.globals.set('_spec_arg', JSON.stringify([blocks, commentsByBlock, source]));
+        presentationSpecs: (blocks, source) => {
+            pyodide.globals.set('_spec_arg', JSON.stringify([blocks, source]));
             return JSON.parse(pyodide.runPython(
                 "import json; json.dumps(presentation_specs(*json.loads(_spec_arg)))"
             ));

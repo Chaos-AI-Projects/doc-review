@@ -215,7 +215,7 @@
      * opts.fetchText(url) -> Promise<string>
      * opts.createRuntime({renderer, viewSpecs}) -> Promise<runtime>
      *   runtime.renderBlocks(source)
-     *   runtime.presentationSpecs(blocks, commentsByBlock, source)
+     *   runtime.presentationSpecs(blocks, source)
      * opts.view    "slides" or "markdown", the view to open on
      */
     function boot(opts) {
@@ -237,11 +237,7 @@
             }).then(function (runtime) {
                 var markdown = sources[2];
                 var blocks = runtime.renderBlocks(markdown);
-                /* An empty comment map, not null: the same builder serves the
-                 * review app, where the map carries the comments a block has.
-                 * A published deck has none, and that is a fact about this
-                 * page rather than a missing argument. */
-                var specs = runtime.presentationSpecs(blocks, {}, markdown);
+                var specs = runtime.presentationSpecs(blocks, markdown);
                 if (!specs || !specs.available) {
                     /* Say which condition failed.  `available` needs BOTH a
                      * `marp: true` front-matter directive and at least one

@@ -67,14 +67,16 @@ The view is three columns on a desktop and stacked panels on a phone:
   **Files** button.
 - The **document**, one table row per markdown block, with the block's line range in the gutter.
   A block is a heading, paragraph, list, table, code fence, mermaid diagram or similar.
-- A **comment sidebar** showing the comments on the block you clicked. It is per-block, not a listing
-  of the whole file. For that, use `GET /api/comments` or `comments_cli.py list`.
+- The **Comments** pane, which lists every open comment of the document, in document order. Clicking
+  highlighted text scrolls the pane to its card, and clicking a card scrolls the document to its
+  text. The **Comments** button hides the pane. On a phone the pane starts closed, and the button
+  opens it above the text. A tap on highlighted text opens the cards in a panel under that block.
 
 To comment, select text. A **Comment** button appears at the end of the selection, and pressing it
 opens the form. The selection can run across blocks. A block with no text to select, such as an
 image, a diagram or a separator, has a **+** in its margin that comments on the whole block. A click
-on a block shows its comments if it has any, and never opens a form. On a phone they open in a panel
-under the block, and a second tap closes it. Every comment has a **Reply** button.
+never opens a form. On a phone the form opens in a panel under the block, and a second tap on the
+highlight closes a panel that has no form in it. Every comment has a **Reply** button.
 
 Relative links between served files are rewritten to `/view` URLs, so a link to a sibling document
 navigates inside the app rather than 404ing.
@@ -105,11 +107,10 @@ Comments thread. Posting against a block that already carries a comment appends 
 thread instead of starting a second one. Each comment can be resolved and unresolved, and
 `POST /comment/{id}/resolve` and `.../unresolve` are the routes behind those controls.
 
-A resolved comment is hidden from the page: its card and its highlight go, and it no longer
-counts in its block's marker. A block with no open comment loses the marker and the tint. The **Show resolved (N)** button in the header brings all N of them back,
-and the browser remembers the choice. A page with nothing resolved has no such button. Resolving a
-comment hides that comment only: an open reply to it stays. The API,
-`comments_cli.py` and `list_comments.py` still list resolved comments.
+A resolved comment is hidden from the page: its card and its highlight go. The **Show resolved (N)**
+button in the header brings all N of them back, and the browser remembers the choice. A page with
+nothing resolved has no such button. Resolving a comment hides that comment only: an open reply to it
+stays. The API, `comments_cli.py` and `list_comments.py` still list resolved comments.
 
 The interesting part is where a comment goes when the document changes. Each comment records what it
 is about as a character range: `range_start` and `range_end` count characters in the text of the
@@ -148,8 +149,10 @@ The page highlights the selected words, the right copy of them when there are se
 comment it highlights every piece that is left, on whichever block each piece is now. A short vertical
 bar shows the place of deleted text, and of selected words that are gone from a block that is not.
 That second bar needs 4 unchanged words in the block before it, or nothing is drawn.
-When it cannot be told which copy of the words was selected, the first is highlighted. A comment on a whole block that is unchanged has no highlight,
-only its marker, and a reply with no selection leaves the highlight to its parent.
+When it cannot be told which copy of the words was selected, the first is highlighted. A comment with
+no selection highlights all the text of its block. A block with no text, such as an image, a diagram
+or a separator, gets an outline instead. A reply with no selection has the highlight of the comment
+it answers.
 
 The card of a comment on deleted text shows the original text and the last words before it that are
 still there. Its line is the one those words end on, or line 1 when none are left. A new comment made
@@ -508,7 +511,8 @@ CDNs.
   header and slide specs both paths share, and `/api/parity-fixture` is how the two are held to the
   same output. Presentation mode lives only on this path, which is why the deck needs a warm
   runtime
-- **Responsive:** desktop = sidebar; mobile = inline expandable panels
+- **Responsive:** desktop = Comments pane beside the text; mobile = the pane above the text, and
+  inline expandable panels
 
 The `id="L{start_line}"` anchor is what comments attach to. It must not change; see the 2026-07-22
 comment-loss incident.
@@ -547,6 +551,7 @@ doc-review/
 │   │                  # kept pure so they can be tested without a browser
 │   ├── contents_pane.js # Hides the Contents pane and remembers it
 │   ├── comment_card.js # Markup of a comment and of the detached section
+│   ├── comment_pane.js # The list of comments in the Comments pane
 │   ├── resolved_switch.js # Hides resolved comments and remembers it
 │   ├── mermaid_init.js # Mermaid container walk, shared by review and deck
 │   └── quote_mark.js  # Selection-anchored comments: match and highlight text
@@ -569,6 +574,8 @@ doc-review/
 ├── test_mermaid_init.js # Mermaid rendering tests (node)
 ├── test_quote_mark.js # Selection-anchor tests (node)
 ├── test_comment_card.js # Comment and detached-section markup tests (node)
+├── test_comment_pane.js # The list in the Comments pane (node)
+├── test_pane_browser.py # The pane and the highlights, each leading to the other (Chromium)
 ├── test_resolved_switch.js # Which comments show, and the switch (node)
 ├── test_resolved_browser.py # The same in a real page (needs Chromium)
 ├── test_contents_pane.js # Contents pane hide and show tests (node)

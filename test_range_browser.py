@@ -91,7 +91,7 @@ def test_a_selection_sends_its_copy_and_the_version_on_screen(site, docs, page):
 
 def test_in_page_navigation_brings_the_new_version(site, docs, page):
     """The renderer here is a stub, so the swap runs without the CDN."""
-    specs = source_row_specs(render_markdown_blocks(OTHER), None)
+    specs = source_row_specs(render_markdown_blocks(OTHER))
     page.goto(site + "/view?path=doc.md")
     page.evaluate("""window.docReviewRenderer = {
         renderBlocks: () => [], sourceRowSpecs: () => %s, tocItemSpecs: () => [],

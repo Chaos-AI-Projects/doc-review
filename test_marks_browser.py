@@ -73,7 +73,9 @@ def test_the_pieces_that_are_left_and_the_place_of_what_is_gone(site, page, post
     gone = post(5)
     post(7, quote="the", quote_occurrence=1)
     page.goto(site + "/view?path=doc.md")
-    assert page.evaluate(DRAWN) == ["L7:the"], "nothing is edited yet"
+    assert page.evaluate(DRAWN) == [
+        "L3:The agent wrote ", "L3:two posts", "L3: in May, and it sent both of them to him",
+        "L5:Every word of this paragraph will go away soon", "L7:the"]
     (tmp_path / "doc.md").write_text(AFTER)
     page.goto(site + "/view?path=doc.md")
     drawn = [

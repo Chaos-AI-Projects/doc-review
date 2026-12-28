@@ -114,24 +114,43 @@ assertDeep("a text of many words",
 /* ── marksByLine: what each block highlights (DR-34) ── */
 
 function M(line, text, copy, gap) {
+    return { line: line, text: text, copy: copy || 0, gap: !!gap, comments: [7] };
+}
+
+/* A mark as the server sends it, and as marksByLine gives it to markQuotes. */
+function sent(line, text, copy, gap) {
     return { line: line, text: text, copy: copy || 0, gap: !!gap };
+}
+
+function drawn(ids, line, text, copy, gap) {
+    return Object.assign({ comments: ids }, sent(line, text, copy, gap));
 }
 
 assertDeep("marks go to the block they name, whichever block the card is on",
     qm.marksByLine([
-        { marks: [M(3, "alpha"), M(5, "beta")] },
-        { marks: [] },
-        { marks: [M(3, "gamma", 1)] },
+        { id: 1, marks: [sent(3, "alpha"), sent(5, "beta")] },
+        { id: 2, marks: [] },
+        { id: 3, marks: [sent(3, "gamma", 1)] },
     ]),
-    { 3: [M(3, "alpha"), M(3, "gamma", 1)], 5: [M(5, "beta")] });
+    { 3: [drawn([1], 3, "alpha"), drawn([3], 3, "gamma", 1)], 5: [drawn([1], 5, "beta")] });
 
 assertDeep("two comments on the same words, or at the same gap, draw one mark",
     qm.marksByLine([
-        { marks: [M(3, "alpha")] }, { marks: [M(3, "alpha")] },
-        { marks: [M(3, "alpha", 0, true)] }, { marks: [M(3, "alpha", 0, true)] },
-        { marks: [M(3, "alpha", 1)] },
+        { id: 1, marks: [sent(3, "alpha")] }, { id: 2, marks: [sent(3, "alpha")] },
+        { id: 3, marks: [sent(3, "alpha", 0, true)] },
+        { id: 4, marks: [sent(3, "alpha", 0, true)] },
+        { id: 5, marks: [sent(3, "alpha", 1)] },
     ]),
-    { 3: [M(3, "alpha"), M(3, "alpha", 0, true), M(3, "alpha", 1)] });
+    { 3: [drawn([1, 2], 3, "alpha"), drawn([3, 4], 3, "alpha", 0, true),
+          drawn([5], 3, "alpha", 1)] });
+
+// The words of the second are inside the first, whichever was written first.
+assertDeep("the longest text is drawn first",
+    qm.marksByLine([
+        { id: 1, marks: [sent(3, "beta")] },
+        { id: 2, marks: [sent(3, "alpha beta gamma")] },
+    ])[3].map(function (m) { return m.text; }),
+    ["alpha beta gamma", "beta"]);
 
 assertDeep("no comments", qm.marksByLine([]), {});
 

@@ -18,7 +18,6 @@ import pytest
 from view_specs import (
     header_fields,
     line_label,
-    row_class,
     source_row_specs,
     toc_item_specs,
 )
@@ -27,14 +26,6 @@ BLOCKS = [
     {"start_line": 1, "end_line": 1, "html": "<h1>T</h1>"},
     {"start_line": 3, "end_line": 5, "html": "<p>body</p>"},
 ]
-
-
-class TestRowClass:
-    def test_plain_row_class(self):
-        assert row_class(0) == "source-line"
-
-    def test_commented_row_class(self):
-        assert row_class(2) == "source-line has-comments"
 
 
 class TestLineLabel:
@@ -46,55 +37,37 @@ class TestLineLabel:
 
 
 class TestSourceRowSpecs:
-    def test_specs_carry_ids_classes_labels_html_and_counts(self):
-        assert source_row_specs(BLOCKS, {"3": [{"id": 1}, {"id": 2}]}) == [
+    def test_specs_carry_ids_lines_labels_and_html(self):
+        """And no word of comments: a published deck has none, and app.js draws them."""
+        assert source_row_specs(BLOCKS) == [
             {
                 "id": "L1",
-                "rowClass": "source-line",
                 "startLine": 1,
                 "endLine": 1,
                 "label": "1",
                 "html": "<h1>T</h1>",
-                "commentCount": 0,
             },
             {
                 "id": "L3",
-                "rowClass": "source-line has-comments",
                 "startLine": 3,
                 "endLine": 5,
                 "label": "3-5",
                 "html": "<p>body</p>",
-                "commentCount": 2,
             },
         ]
 
-    def test_resolved_comments_neither_tint_a_row_nor_count(self):
-        """DR-29: hidden is the default, so the first paint has no trace."""
-        specs = source_row_specs(BLOCKS, {
-            1: [{"id": 1, "resolved": 1}],
-            3: [{"id": 2, "resolved": 1}, {"id": 3, "resolved": 0}],
-        })
-        assert [(s["rowClass"], s["commentCount"]) for s in specs] == [
-            ("source-line", 0), ("source-line has-comments", 1),
-        ]
-
-    def test_no_comment_data_marks_no_rows(self):
-        specs = source_row_specs(BLOCKS, None)
-        assert [s["rowClass"] for s in specs] == ["source-line", "source-line"]
-
     def test_no_blocks_no_rows(self):
-        assert source_row_specs(None, {}) == []
-
-    def test_int_and_str_comment_keys_agree(self):
-        """The server passes int block keys, JSON hands back str keys — both
-        must produce identical specs or a soft swap would drop the markers."""
-        assert source_row_specs(BLOCKS, {3: [{"id": 1}]}) == source_row_specs(
-            BLOCKS, {"3": [{"id": 1}]}
-        )
+        assert source_row_specs(None) == []
 
     def test_anchor_id_is_the_block_start_line(self):
         """The ``id="L{start_line}"`` contract comments are anchored to."""
-        assert [s["id"] for s in source_row_specs(BLOCKS, {})] == ["L1", "L3"]
+        assert [s["id"] for s in source_row_specs(BLOCKS)] == ["L1", "L3"]
+
+    def test_the_builders_take_no_comments(self):
+        """app.js draws them (DR-40), and the published deck runs this module too."""
+        source = (Path(__file__).parent / "view_specs.py").read_text()
+        assert "comments_by_block" not in source
+        assert "has-comments" not in source
 
 
 class TestTocItemSpecs:
@@ -174,13 +147,11 @@ class TestPyodideBridgeContract:
         return json.loads(json.dumps(fn(*json.loads(json.dumps(args)))))
 
     def test_row_specs_survive_the_round_trip(self):
-        assert self._via_bridge(
-            source_row_specs, [BLOCKS, {3: [{"id": 1}]}]
-        ) == source_row_specs(BLOCKS, {3: [{"id": 1}]})
+        assert self._via_bridge(source_row_specs, [BLOCKS]) == source_row_specs(BLOCKS)
 
     def test_row_specs_accept_the_js_null_defaults(self):
-        """app.js passes ``blocks || null`` / ``commentsByBlock || null``."""
-        assert self._via_bridge(source_row_specs, [None, None]) == []
+        """view.html passes ``blocks || null``."""
+        assert self._via_bridge(source_row_specs, [None]) == []
 
     def test_toc_specs_survive_the_round_trip(self):
         toc = [{"level": 2, "text": "Sub", "start_line": 9}]
@@ -199,7 +170,7 @@ class TestNoJsDuplicate:
         return (Path(__file__).parent / "static" / "nav_logic.js").read_text()
 
     @pytest.mark.parametrize(
-        "name", ["sourceRowSpecs", "tocItemSpecs", "headerFields", "rowClass", "lineLabel"]
+        "name", ["sourceRowSpecs", "tocItemSpecs", "headerFields", "lineLabel"]
     )
     def test_ported_builder_removed_from_js(self, name, nav_logic_src):
         assert name not in nav_logic_src, (

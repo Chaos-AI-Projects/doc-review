@@ -1,8 +1,8 @@
 /* doc-review — hiding resolved comments (DR-29).
  *
- * A resolved comment leaves the page: its card, its block's tint and marker,
- * and its quote highlight.  "Show resolved (N)" in the header brings them
- * back.  The choice is kept in localStorage, like the Contents pane's.
+ * A resolved comment leaves the page: its card and its highlight.  "Show
+ * resolved (N)" in the header brings them back.  The choice is kept in
+ * localStorage, like the Contents pane's.
  *
  * This module decides which comments show; app.js draws what it returns.
  * UMD-shaped like quote_mark.js, so test_resolved_switch.js can require() it.

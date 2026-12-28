@@ -54,53 +54,24 @@ _SPOT_LAYOUT = "_class"
 _GLOBAL_LAYOUT = "class"
 
 
-def row_class(comment_count):
-    """CSS classes for a source row, flagged when it carries comments."""
-    return "source-line" + (" has-comments" if comment_count else "")
-
-
 def line_label(block):
     """Gutter label: ``"4"`` for a single line, ``"4-7"`` for a range."""
     start, end = block["start_line"], block["end_line"]
     return f"{start}-{end}" if end != start else str(start)
 
 
-def _comment_count(comments_by_block, start_line):
-    """Open comments anchored to *start_line*.
-
-    A resolved comment is hidden until the reader asks for it (DR-29), so it
-    does not tint its block or count in the marker.  ``app.js`` redraws both
-    when the reader shows resolved comments.
-
-    The server passes a dict keyed by int; the same dict arrives from JSON on
-    the client keyed by str.  Both must resolve or a soft swap would silently
-    drop the comment markers.
-    """
-    if not comments_by_block:
-        return 0
-    entries = comments_by_block.get(start_line)
-    if entries is None:
-        entries = comments_by_block.get(str(start_line))
-    return sum(1 for c in entries or [] if not c.get("resolved"))
-
-
-def source_row_specs(blocks, comments_by_block=None):
+def source_row_specs(blocks):
     """Describe the source table rows for a rendered document."""
-    specs = []
-    for block in blocks or []:
-        count = _comment_count(comments_by_block, block["start_line"])
-        specs.append(
-            {
-                "id": f"L{block['start_line']}",
-                "rowClass": row_class(count),
-                "startLine": block["start_line"],
-                "endLine": block["end_line"],
-                "label": line_label(block),
-                "html": block["html"],
-                "commentCount": count,
-            }
-        )
-    return specs
+    return [
+        {
+            "id": f"L{block['start_line']}",
+            "startLine": block["start_line"],
+            "endLine": block["end_line"],
+            "label": line_label(block),
+            "html": block["html"],
+        }
+        for block in blocks or []
+    ]
 
 
 def toc_item_specs(toc):
@@ -291,7 +262,7 @@ def _layout_name(name):
     return name if name in PRESENTATION_LAYOUTS else "default"
 
 
-def slide_specs(blocks, comments_by_block=None):
+def slide_specs(blocks):
     """Group the review-mode rows into slides (#452).
 
     A slide is the run of blocks between two ``---`` breaks.  The rows are the
@@ -306,7 +277,7 @@ def slide_specs(blocks, comments_by_block=None):
     a line range.  A ``two-column`` slide's column break is dropped the same
     way, and its ``regions`` slice the rows rather than copying them (DR-11).
     """
-    specs = source_row_specs(blocks, comments_by_block)
+    specs = source_row_specs(blocks)
     slides = []
     entries = []
     spot = ""     # this slide only, cleared at every break
@@ -406,7 +377,7 @@ def chrome_specs(blocks, directives):
     return {"header": header, "footer": _unquote(directives.get("footer", ""))}
 
 
-def presentation_specs(blocks, comments_by_block=None, source=""):
+def presentation_specs(blocks, source=""):
     """Everything the client needs to present a document as slides (#452).
 
     Honours the global ``marp`` / ``theme`` / ``paginate`` front-matter
@@ -415,7 +386,7 @@ def presentation_specs(blocks, comments_by_block=None, source=""):
     directives each slide carries on its own spec (#462).
     """
     directives = front_matter_directives(source)
-    slides = slide_specs(blocks, comments_by_block)
+    slides = slide_specs(blocks)
     theme = directives.get("theme", "")
     return {
         # Metadata-gated (#455): presenting arbitrary markdown makes no sense,

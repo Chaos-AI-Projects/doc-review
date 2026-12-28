@@ -184,8 +184,8 @@ function fakeRuntime(log, specs) {
                 log.push(["renderBlocks", src]);
                 return [{ start_line: 4, html: "<h1>One</h1>" }];
             },
-            presentationSpecs: function (blocks, comments, src) {
-                log.push(["presentationSpecs", blocks, comments, src]);
+            presentationSpecs: function (blocks, src) {
+                log.push(["presentationSpecs", blocks, src]);
                 return specs;
             },
         });
@@ -249,15 +249,12 @@ cases.push(function () {
     });
 });
 
-// 2. presentation_specs is called with an EMPTY comment map and the raw source.
-//    There are no comments on a published deck, and passing null instead would
-//    make the slide rows disagree with the review app's.
+// 2. presentation_specs is called with the rendered blocks and the raw source.
 cases.push(function () {
     var h = harness();
     return h.boot().then(function () {
         var call = h.log.filter(function (e) { return e[0] === "presentationSpecs"; })[0];
-        assertDeep("case2 comment map is empty, not null", call[2], {});
-        assert("case2 source passed through", call[3], MARKDOWN);
+        assert("case2 source passed through", call[2], MARKDOWN);
         assertDeep("case2 blocks come from renderBlocks", call[1],
             [{ start_line: 4, html: "<h1>One</h1>" }]);
     });
@@ -748,10 +745,10 @@ cases.push(function () {
             assertDeep("case17 the markdown and a null doc path reach the renderer",
                 set, [["set", "_source", "SOURCE TEXT"], ["set", "_doc_path", null]]);
 
-            runtime.presentationSpecs([{ start_line: 4 }], {}, "SOURCE TEXT");
+            runtime.presentationSpecs([{ start_line: 4 }], "SOURCE TEXT");
             var arg = of("set").slice(-1)[0];
             assertDeep("case17 the spec builder's arguments keep their order",
-                JSON.parse(arg[2]), [[{ start_line: 4 }], {}, "SOURCE TEXT"]);
+                JSON.parse(arg[2]), [[{ start_line: 4 }], "SOURCE TEXT"]);
         });
 });
 

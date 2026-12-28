@@ -189,13 +189,13 @@ assert("another element going fullscreen does not exit the deck",
 
 // ── Render-spec builders moved to Python (#451) ──
 //
-// sourceRowSpecs / tocItemSpecs / headerFields / rowClass / lineLabel now live
+// sourceRowSpecs / tocItemSpecs / headerFields / lineLabel now live
 // in view_specs.py so the Jinja render and the soft swap share one source of
 // truth; their cases were ported to test_view_specs.py.  Assert the JS copies
 // are really gone — two implementations is exactly the drift the port removes.
 
 var ported = [
-    "sourceRowSpecs", "tocItemSpecs", "headerFields", "rowClass", "lineLabel",
+    "sourceRowSpecs", "tocItemSpecs", "headerFields", "lineLabel",
     // Slide grouping is Python too (#452) — grouping the same row specs is what
     // makes a comment resolve to the same block in both modes.
     "slideSpecs", "presentationSpecs", "frontMatterDirectives",

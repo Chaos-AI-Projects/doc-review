@@ -40,6 +40,7 @@ from char_range import (
     comment_range,
     is_on_page,
     only_copy_on_page,
+    page_text,
     place_on_page,
     range_on_page,
 )
@@ -807,11 +808,17 @@ class _BlockFinder:
         paragraph split in two could put "agreed, change it" on the half that
         nobody asked to change.
         """
+        return self._answered(
+            comment, lambda c: len(_words(c.get("quote"))) >= MIN_WORDS
+        )
+
+    def _answered(self, comment: dict, speaks_for_itself) -> dict:
+        """The first comment that *speaks_for_itself*, from *comment* up its thread.
+
+        The walk stops at the last one written on the same text as *comment*.
+        """
         seen = set()
-        while (
-            len(_words(comment.get("quote"))) < MIN_WORDS
-            and comment["id"] not in seen
-        ):
+        while not speaks_for_itself(comment) and comment["id"] not in seen:
             seen.add(comment["id"])
             parent_id = comment.get("parent_id")
             parent = self._comment_by_id(parent_id) if parent_id else None
@@ -1058,15 +1065,18 @@ class _Placer(_BlockFinder):
         Each mark is a ``text`` on the block at ``line``, and which ``copy`` of it
         there.  A ``gap`` highlights nothing: the comment's text used to follow.
 
-        A comment on a whole block that is unchanged has none, because the block's
-        marker says it.  Nor has a reply with no selection, whose parent has them.
-        One across blocks marks each block it touches, also a whole one.
+        A comment on a whole block marks all the text of it (DR-40).  A block with
+        no text, such as an image, has no mark, and the page outlines it.  A reply
+        with no selection has the marks of the comment it answers, which can be
+        resolved and hidden.  One across blocks marks each block it touches.  A row
+        that only has a line has none: nothing says what is on that line now.
         """
         if place.deleted_at is not None:
             return [self._gap(place.deleted_at, line)]
+        comment = self._answered(comment, lambda c: c["quote"])
         quote, range_text = comment["quote"], self.range_text(comment)
         parts = self._parts(comment)
-        if parts and (quote or self._searched_for(comment) is comment):
+        if parts:
             return [
                 mark for part in parts
                 if (on := self.place(part)).block is not None
@@ -1080,7 +1090,19 @@ class _Placer(_BlockFinder):
             return self._pieces(comment) or self._gone(comment, place.block)
         if place.edited and self._searched_for(comment) is comment:
             return self._pieces(comment)
-        return []
+        # What is left is a comment on a whole block, or one whose text is not on
+        # the page: the words it selected are gone, or a part of a longer range
+        # ends in what the page does not show.
+        if place.edited or place.block is None or (
+            range_text not in (None, comment["anchor_text"])
+        ):
+            return []
+        # From its first word to its last, as a selection of all of it is marked, so
+        # that the two draw one mark.  A block can show text without a word in it.
+        whole = range_on_page(place.block, 0, len(place.block["raw"])) or {
+            "text": page_text(place.block).strip(), "copy": 0,
+        }
+        return [{"line": line, **whole, "gap": False}] if whole["text"] else []
 
     def _pieces(self, comment: dict) -> list[dict]:
         """A mark on each piece of *comment*'s range, on whichever block it is."""
@@ -1491,9 +1513,7 @@ async def view_file(request: Request, path: str = Query(...)):
         context={
             **payload,
             "files": _list_files(_source_root),
-            "row_specs": source_row_specs(
-                payload["blocks"], payload["comments_by_block"]
-            ),
+            "row_specs": source_row_specs(payload["blocks"]),
             "toc_specs": toc_item_specs(payload["toc"]),
             "header": header_fields(payload),
         },

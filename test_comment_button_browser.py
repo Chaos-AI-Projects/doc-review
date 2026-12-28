@@ -153,7 +153,7 @@ class Reader:
     def hint(self):
         """Whether the pane holds what it held when the page was loaded."""
         return "Select text" in self.page.evaluate(
-            "document.getElementById('sidebar').textContent")
+            "document.getElementById('sidebar').textContent") and not self.form
 
     @property
     def marked(self):
@@ -319,34 +319,15 @@ def test_a_block_with_no_text_has_a_plus(reader):
     comment = reader.post("on the diagram")
     assert comment["range_text"].startswith("```mermaid")
     assert reader.marked == []
-    # It keeps the "+" beside its marker, and the two do different things.
     assert reader.page.evaluate(adds) == ["L5", "L7", "L13"]
-    reader.page.click("#L7 .marker-btn")
     assert (reader.page.cards("#sidebar"), reader.form) == (["on the diagram"], None)
-
-
-def test_a_click_on_a_commented_block_shows_its_cards(reader):
-    reader.drag(reader.point(3, 6), reader.point(3, 10))
-    reader.click(reader.button)
-    reader.post("first")
-    # A drag that ends in the block is a selection, not a request for them.
-    reader.drag(reader.point(3, 0), reader.point(3, 5))
-    assert reader.page.cards("#sidebar") == []
-    reader.click(reader.point(3, 13))
-    assert (reader.page.cards("#sidebar"), reader.form) == (["first"], None)
-    # The marker works whatever is selected.
-    reader.page.evaluate("document.querySelector('#sidebar').firstElementChild.innerHTML = ''")
-    reader.drag(reader.point(17, 0), reader.point(17, 5))
-    reader.page.click("#L3 .marker-btn")
-    assert reader.page.cards("#sidebar") == ["first"]
 
 
 def test_a_comment_across_blocks_is_answered_from_its_card(reader):
     reader.drag(reader.point(3, 11), reader.point(11, 13))
     reader.click(reader.button)
     parent = reader.post("on both")
-    # Its card is on the first block, and a click on the last shows it too.
-    reader.click(reader.point(11, 2))
+    # Its card is on the first block.
     assert reader.page.cards("#sidebar") == ["on both"]
     assert reader.page.evaluate(
         "document.querySelector('#sidebar h3').textContent") == "Line 3"
@@ -434,23 +415,26 @@ def test_a_phone_panel_is_below_the_selection_and_closes(phone):
     assert phone.page.evaluate(where) == "L11"
     phone.post("on both")
 
-    phone.tap(phone.point(17, 2))
-    assert phone.page.evaluate(where) is None, "nothing to show on that block"
+    phone.tap(phone.point(3, 2))
+    assert phone.page.evaluate(where) is None, "that is not highlighted"
     width = "document.querySelector('#L3 .line-content').offsetWidth"
     full = phone.page.evaluate(width)
-    phone.tap(phone.point(3, 2))
+    phone.tap(phone.point(3, 13))
     assert phone.page.evaluate(where) == "L3"
     assert phone.page.cards(".inline-comments") == ["on both"]
     assert phone.page.evaluate(width) == full, "the panel takes no room from the text"
-    phone.tap(phone.point(3, 2))
+    phone.tap(phone.point(3, 13))
     assert phone.page.evaluate(where) is None, "a second tap puts them away"
+    # Its last block shows the card too, under the text that was tapped.
+    phone.tap(phone.point(11, 2))
+    assert phone.page.evaluate(where) == "L11"
+    assert phone.page.cards(".inline-comments") == ["on both"]
     # Unless a draft is open there.
-    phone.tap(phone.point(3, 2))
     phone.page.click(".inline-comments .reply-btn")
-    phone.tap(phone.point(3, 2))
-    assert phone.page.evaluate(where) == "L3" and phone.form
+    phone.tap(phone.point(11, 2))
+    assert phone.page.evaluate(where) == "L11" and phone.form
     phone.page.click(".inline-comments .cancel-btn")
-    phone.tap(phone.point(3, 2))
+    phone.tap(phone.point(11, 2))
     assert phone.page.evaluate(where) is None
 
 
@@ -458,7 +442,7 @@ def test_a_soft_swap_draws_the_plus_again(site, doc, page):  # noqa: F811
     """The renderer here is a stub, so the swap runs without the CDN."""
     other = "# Other\n\n---\n"
     (doc / "other.md").write_text(other)
-    specs = source_row_specs(render_markdown_blocks(other), None)
+    specs = source_row_specs(render_markdown_blocks(other))
     reader = Reader(page, site)
     page.click("#L5 .add-btn")
     assert not reader.hint
