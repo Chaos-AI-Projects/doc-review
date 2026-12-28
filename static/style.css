@@ -566,6 +566,9 @@ body:not(:has(.file-nav .toc-section)) .nav-col-handle {
  * theme instead (DR-8). */
 .presentation .slide .mermaid { background: #fff; }
 .presentation.theme-default .slide .mermaid { color: #222; }
+/* So does the published page's markdown view (standalone.html), which draws
+ * with the same light theme and has no theme.js to follow. */
+.standalone-document .mermaid { background: #fff; color: #222; }
 
 .line-content .mermaid svg,
 .presentation .slide .mermaid svg,

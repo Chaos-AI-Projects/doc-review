@@ -1,11 +1,12 @@
 /* doc-review — mermaid container rendering, shared by review and presentation
  * mode (MS-605).
  *
- * The CDN import and mermaid's own configuration stay at the call site in
- * view.html; this module only walks a root for `.mermaid` containers and swaps
- * each one's escaped source for the SVG a supplied render function returns.
+ * The CDN import and mermaid's own configuration stay at the two call sites,
+ * templates/view.html and standalone.html; this module only walks a root for
+ * `.mermaid` containers and swaps each one's escaped source for the SVG a
+ * supplied render function returns.
  * That keeps it dependency-free, so test_mermaid_init.js can `require()` and
- * exercise the *same* code the browser runs (view.html consumes it as
+ * exercise the *same* code the browser runs (both pages consume it as
  * `window.docReviewMermaid`) instead of testing a mirrored copy.
  *
  * The root argument is what makes the deck work.  The review DOM is hidden

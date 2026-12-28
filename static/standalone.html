@@ -2,7 +2,7 @@
 <!--
   doc-review — standalone presentation page (MS-619 slice 2).
 
-  A deck with no server behind it.  Slice 3 copies this file, the three scripts
+  A deck with no server behind it.  Slice 3 copies this file, the four scripts
   it loads, renderer.py, view_specs.py, a style.css subset and the fonts/ it
   references (DR-2 themes) into
   ChaosEternal/ChaosEternal.github.io as slides/, so every url below is
@@ -10,14 +10,14 @@
   app reads the same two Python modules through /spike and /py, which wrap them
   in JSON; a published page has neither route.
 
-  Only the CDN import and Pyodide's own configuration live here, mirroring
+  Only the CDN imports and their own configuration live here, mirroring
   templates/view.html.  Everything testable is in static/standalone.js, which
   runs under Node.
 
   The deck markdown defaults to talk.md next to this page and ?talk=<file>
-  picks another, so one page can serve several talks.  Diagrams are out of
-  scope for now: a `mermaid` block renders as its escaped source rather than a
-  drawing, the same fallback view.html shows when the mermaid CDN is unreachable.
+  picks another, so one page can serve several talks.  A `mermaid` block is
+  drawn once the deck is on screen, and shows its source if the mermaid CDN is
+  unreachable, as in view.html.
 -->
 <html lang="en">
 <head>
@@ -42,9 +42,10 @@
 
 <script src="nav_logic.js"></script>
 <script src="deck_dom.js"></script>
+<script src="mermaid_init.js"></script>
 <script src="standalone.js"></script>
 <script type="module">
-// The Pyodide half, and nothing else.  It is kept out of standalone.js so that
+// The two CDN halves, and nothing else.  They are kept out of standalone.js so that
 // module needs no network and Node can drive the whole load path; everything
 // this script used to do inline -- the elements, the keyboard, ?talk=, the
 // dataset urls, the text fetch -- is bootPage() over there, under test.
@@ -91,6 +92,15 @@ const createRuntime = async (sources) => {
     };
 };
 
+// One light theme in both views, because style.css keeps the diagram box white.
+// A diagram that does not parse keeps its source on screen; without
+// suppressErrorRendering, mermaid also leaves an error graphic in <body>.
+const loadMermaid = async () => {
+    const m = await import('https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs');
+    m.default.initialize({ startOnLoad: false, theme: 'default', suppressErrorRendering: true });
+    return (id, src) => m.default.render(id, src);
+};
+
 window.docReviewStandalone.bootPage({
     doc: document,
     deckDom: window.docReviewDeck,
@@ -98,6 +108,8 @@ window.docReviewStandalone.bootPage({
     fetch: window.fetch.bind(window),
     search: window.location.search,
     createRuntime: createRuntime,
+    mermaidInit: window.docReviewMermaid,
+    loadMermaid: loadMermaid,
 });
 </script>
 </body>

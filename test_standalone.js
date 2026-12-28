@@ -22,6 +22,7 @@
 var path = require("path");
 var deckDom = require(path.join(__dirname, "static", "deck_dom.js"));
 var navLogic = require(path.join(__dirname, "static", "nav_logic.js"));
+var mermaidInit = require(path.join(__dirname, "static", "mermaid_init.js"));
 var standalone = require(path.join(__dirname, "static", "standalone.js"));
 
 var failures = [];
@@ -605,8 +606,8 @@ cases.push(function () {
  * moved to kill, one layer further out.
  *
  * So read the script out of the page and run it, with the browser stubbed.
- * The body has no static import, and its one dynamic import -- the CDN bundle,
- * which is the only line Node genuinely cannot run -- is swapped for a stub,
+ * The body has no static import, and its two dynamic imports -- the CDN
+ * bundles, the only lines Node genuinely cannot run -- are swapped for a stub,
  * so this reaches no network.  A syntax error in the page fails here too,
  * because the vm parses the real text.
  */
@@ -627,7 +628,7 @@ function runPageScript(stubs) {
         __cdnImport: stubs.cdnImport,
     };
     sandbox.self = sandbox;
-    vm.runInNewContext(body.replace("import(", "__cdnImport("), sandbox);
+    vm.runInNewContext(body.replace(/await import\(/g, "await __cdnImport("), sandbox);
     return sandbox;
 }
 
@@ -638,6 +639,15 @@ function pageStubs(search) {
     var doc = { marker: "the page's document" };
     var deckDom = { marker: "window.docReviewDeck" };
     var navLogic = { marker: "window.docReviewNavLogic" };
+    var mermaidInit = { marker: "window.docReviewMermaid" };
+    var mermaid = {
+        calls: [],
+        initialize: function (config) { mermaid.calls.push(["initialize", config]); },
+        render: function (id, src) {
+            mermaid.calls.push(["render", id, src]);
+            return Promise.resolve({ svg: "<svg>" + src + "</svg>" });
+        },
+    };
     var pyodide = {
         calls: [],
         loadPackage: function (name) { pyodide.calls.push(["loadPackage", name]); return Promise.resolve(); },
@@ -668,10 +678,13 @@ function pageStubs(search) {
         doc: doc,
         deckDom: deckDom,
         navLogic: navLogic,
+        mermaidInit: mermaidInit,
+        mermaid: mermaid,
         pyodide: pyodide,
         document: doc,
         cdnImport: function (url) {
             seen.cdn.push(url);
+            if (url.indexOf("mermaid") !== -1) return Promise.resolve({ default: mermaid });
             return Promise.resolve({
                 loadPyodide: function (opts) {
                     pyodide.calls.push(["loadPyodide", opts.indexURL]);
@@ -685,6 +698,7 @@ function pageStubs(search) {
             },
             docReviewDeck: deckDom,
             docReviewNavLogic: navLogic,
+            docReviewMermaid: mermaidInit,
             location: { search: search || "" },
             fetch: function (url) { seen.fetched.push(url); return Promise.resolve({ url: url }); },
         },
@@ -703,6 +717,7 @@ cases.push(function () {
     assert("case16 the real document is handed in", env.doc, stubs.doc);
     assert("case16 the deck builder is handed in", env.deckDom, stubs.deckDom);
     assert("case16 the key vocabulary is handed in", env.navLogic, stubs.navLogic);
+    assert("case16 the diagram walk is handed in", env.mermaidInit, stubs.mermaidInit);
     assert("case16 the query string reaches the talk filter", env.search, "?talk=intro.md");
     assert("case16 the Pyodide factory is handed in", typeof env.createRuntime, "function");
     // The fetcher must be the browser's, for the url it is given: a wrapper
@@ -890,6 +905,125 @@ cases.push(function () {
         return bootForViews("?view=bogus");
     }).then(function (r) {
         assert("case20 an unknown view opens on the slides", r.deck.hidden, false);
+    });
+});
+
+/* ── Diagrams on the published page (BR-168) ──
+ *
+ * renderer.py emits a mermaid fence as its escaped source, and something has to
+ * draw it.  The review app's page does; this one did not, so a published deck
+ * showed the source of every diagram.
+ */
+
+function addDiagrams(parent, sources) {
+    sources.forEach(function (src) {
+        var c = node("div");
+        c.className = "mermaid";
+        c.textContent = src;
+        parent.appendChild(c);
+    });
+    return parent;
+}
+
+/* deck_dom whose deck carries these diagram containers, since the Node stub
+ * does not parse innerHTML. */
+function diagramDeckDom(sources) {
+    var out = countingDeckDom([]);
+    out.buildDeck = function () {
+        return addDiagrams(deckDom.buildDeck.apply(null, arguments), sources);
+    };
+    return out;
+}
+
+function bootWithDiagrams(sources, loadMermaid, specs) {
+    var doc = makePageDoc(PAGE_DATASET);
+    // The markdown view is built from the same blocks, so it has them too.
+    doc.createElement = function (tag) {
+        return tag === "article" ? addDiagrams(node(tag), sources) : node(tag);
+    };
+    return standalone.bootPage({
+        doc: doc,
+        deckDom: diagramDeckDom(sources),
+        navLogic: navLogic,
+        mermaidInit: mermaidInit,
+        loadMermaid: function () { return loadMermaid(doc); },
+        fetch: fakeFetch({
+            "renderer.py": "# r", "view_specs.py": "# v", "talk.md": MARKDOWN,
+        }, []),
+        search: "",
+        createRuntime: fakeRuntime([], specs || specsFixture()),
+    }).then(function (ok) {
+        return { ok: ok, doc: doc, diagrams: doc.mount.querySelectorAll("div.mermaid") };
+    });
+}
+
+// 22. Every diagram in both views is drawn from its own source, once the deck is
+//     already on screen: the library is another CDN fetch, and a talk must not
+//     wait for it.
+cases.push(function () {
+    var stateAtLoad = null;
+    return bootWithDiagrams(["graph A", "graph B"], function (doc) {
+        stateAtLoad = doc.status.getAttribute("data-state");
+        return Promise.resolve(function (id, src) {
+            return Promise.resolve({ svg: "<svg>" + src + "</svg>" });
+        });
+    }).then(function (r) {
+        assert("case22 boot reports success", r.ok, true);
+        assert("case22 the deck was ready before the library loaded", stateAtLoad, "ready");
+        assertDeep("case22 each diagram is drawn from its own source",
+            r.diagrams.map(function (d) { return d.innerHTML; }),
+            ["<svg>graph A</svg>", "<svg>graph B</svg>",
+             "<svg>graph A</svg>", "<svg>graph B</svg>"]);
+    });
+});
+
+// 23. A library that will not load costs the diagrams and nothing else: the
+//     deck stays, the source stays readable, and the page reports no error.
+cases.push(function () {
+    return bootWithDiagrams(["graph A"], function () {
+        return Promise.reject(new Error("cdn down"));
+    }).then(function (r) {
+        assert("case23 boot still reports success", r.ok, true);
+        assert("case23 the status stays ready", r.doc.status.getAttribute("data-state"), "ready");
+        assert("case23 the source is left in place", r.diagrams[0].innerHTML, null);
+        assert("case23 and readable", r.diagrams[0].textContent, "graph A");
+    });
+});
+
+// 24. No diagram, no download: the library is large, and most talks have none.
+//     Nor when the document is no deck, and nothing was mounted.
+cases.push(function () {
+    var loads = 0;
+    function load() { loads++; return Promise.resolve(function () {}); }
+    return bootWithDiagrams([], load).then(function (r) {
+        assert("case24 boot reports success", r.ok, true);
+        assert("case24 a deck without diagrams loads no library", loads, 0);
+        return bootWithDiagrams(["graph A"], load, specsFixture(false));
+    }).then(function (r) {
+        assert("case24 an unavailable deck reports failure", r.ok, false);
+        assert("case24 and loads no library", loads, 0);
+    });
+});
+
+// 25. The page's own half: the library is the one view.html draws with, does
+//     not scan the page by itself, adds no error graphic to the page for a
+//     diagram that does not parse, and draws with its light theme, which the
+//     white diagram box in style.css assumes.
+cases.push(function () {
+    var stubs = pageStubs("");
+    runPageScript(stubs);
+    return stubs.seen.env.loadMermaid().then(function (render) {
+        var view = require("fs").readFileSync(
+            path.join(__dirname, "templates", "view.html"), "utf8");
+        assertDeep("case25 only the bundle view.html uses is fetched", stubs.seen.cdn,
+            [/import\('([^']*mermaid[^']*)'\)/.exec(view)[1]]);
+        assertDeep("case25 it is configured before any drawing", stubs.mermaid.calls,
+            [["initialize", { startOnLoad: false, theme: "default", suppressErrorRendering: true }]]);
+        return render("id-1", "graph A");
+    }).then(function (result) {
+        assertDeep("case25 a drawing gets its id and source in order",
+            stubs.mermaid.calls[1], ["render", "id-1", "graph A"]);
+        assert("case25 and returns the svg", result.svg, "<svg>graph A</svg>");
     });
 });
 

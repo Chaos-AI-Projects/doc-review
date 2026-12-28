@@ -82,14 +82,15 @@ class TestPalette:
         """Every colour outside :root and the named deck themes is a variable.
 
         A literal here would stay light in dark mode.  The allowed exceptions
-        are white glyphs on a filled control, and the deck's diagram box,
-        which is white in every deck theme.
+        are white glyphs on a filled control, and the diagram box of a deck
+        and of the published page, which is white in every theme.
         """
         allowed = {
             '.comment-form button[type="submit"]',
             ".presentation-control", ".view-toggle",
             ".presentation .slide .mermaid",
             ".presentation.theme-default .slide .mermaid",
+            ".standalone-document .mermaid",
         }
         offenders = []
         for sel, body in rules(CSS):
@@ -100,6 +101,14 @@ class TestPalette:
             if COLOR.search(body):
                 offenders.append(sel)
         assert offenders == []
+
+    def test_published_diagrams_sit_on_a_white_box(self):
+        """standalone.html draws with mermaid's light theme in both views, and
+        its markdown view follows the OS, so on a dark one the box must not."""
+        bodies = [b for s, b in rules(CSS) if s == ".standalone-document .mermaid"]
+        assert len(bodies) == 1
+        assert re.search(r"background:\s*#fff\s*;", bodies[0])
+        assert re.search(r"(?<!-)color:\s*#222\s*;", bodies[0])
 
     @pytest.mark.parametrize("name", NAMED_DECK_THEMES)
     def test_named_deck_themes_keep_their_palette(self, name):

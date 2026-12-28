@@ -555,7 +555,7 @@ doc-review/
 │   ├── comment_pane.js # The list of comments in the Comments pane
 │   ├── comment_send.js # Posts the comment forms without a page load
 │   ├── resolved_switch.js # Hides resolved comments and remembers it
-│   ├── mermaid_init.js # Mermaid container walk, shared by review and deck
+│   ├── mermaid_init.js # Mermaid container walk, shared by review, deck and the published page
 │   └── quote_mark.js  # Selection-anchored comments: match and highlight text
 ├── test_db.py         # Data layer tests
 ├── test_carry.py      # Range-carrying tests

@@ -2243,10 +2243,10 @@ class TestSpaClientNavigation:
         assert resp.status_code == 200
 
     def test_standalone_page_loads_its_modules_first(self, client):
-        """nav_logic and deck_dom must be in scope before standalone.js runs.
+        """Every module the page hands over must load before standalone.js.
 
-        The page hands both to createDeckApp() as `window.docReviewNavLogic`
-        and `window.docReviewDeck`, so a dropped or reordered tag costs a
+        The page passes them as `window.docReviewNavLogic`,
+        `window.docReviewDeck` and `window.docReviewMermaid`, so a dropped or reordered tag costs a
         TypeError that appears only after the Pyodide boot -- minutes into a
         talk, on a page with no server-side fallback (MS-619).
 
@@ -2255,7 +2255,7 @@ class TestSpaClientNavigation:
         substring search finds the prose and compares comment positions."""
         html = client.get("/static/standalone.html").text
         entry = html.index('src="standalone.js"')
-        for dep in ("nav_logic.js", "deck_dom.js"):
+        for dep in ("nav_logic.js", "deck_dom.js", "mermaid_init.js"):
             assert html.index(f'src="{dep}"') < entry, (
                 f"standalone.html loads {dep} after standalone.js"
             )
