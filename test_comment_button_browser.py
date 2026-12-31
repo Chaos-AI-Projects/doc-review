@@ -95,10 +95,11 @@ class Reader:
     def point(self, line, at):
         return self.page.evaluate(POINT % (line, at))
 
-    def mouse(self, kind, where, clicks=1):
+    def mouse(self, kind, where, clicks=1, button="left"):
         self.page.send("Input.dispatchMouseEvent", {
-            "type": "mouse" + kind, "x": where[0], "y": where[1], "button": "left",
-            "buttons": 0 if kind == "Released" else 1, "clickCount": clicks,
+            "type": "mouse" + kind, "x": where[0], "y": where[1], "button": button,
+            "buttons": 0 if kind == "Released" else {"left": 1, "right": 2}[button],
+            "clickCount": clicks,
         })
 
     def click(self, where, times=1):
@@ -118,6 +119,15 @@ class Reader:
         self.page.send("Input.dispatchTouchEvent", {
             "type": "touchStart", "touchPoints": [{"x": where[0], "y": where[1]}],
         })
+        self.page.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+        self.settle()
+
+    def swipe(self, where, by):
+        """A finger goes down at `where` and moves up or down the screen."""
+        for kind, y in [("Start", 0), *(("Move", by * n / 10) for n in range(1, 11))]:
+            self.page.send("Input.dispatchTouchEvent", {
+                "type": "touch" + kind, "touchPoints": [{"x": where[0], "y": where[1] + y}],
+            })
         self.page.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
         self.settle()
 
@@ -215,6 +225,70 @@ def test_the_button_goes_with_the_selection(reader):
     assert reader.form is None
     reader.click(reader.point(17, 2))
     assert reader.button is None
+
+
+@pytest.mark.parametrize("kept", [True, False], ids=["reselected", "cleared"])
+def test_a_scroll_that_starts_on_the_button_does_not_pin_it(site, doc, page, kept):  # noqa: F811
+    (doc / "doc.md").write_text(DOC + "\nmore\n" * 200)
+    phone = Reader(page, site, phone=True)
+    page.evaluate("""["pointerdown", "pointerup", "pointercancel", "click"].forEach((type) =>
+        document.addEventListener(type, (e) => (window.fired = window.fired || []).push(
+            type + (e.target.matches(".comment-here") ? " button" : ""))))""")
+    phone.select((3, 6), (3, 10))
+    phone.swipe(phone.button, -100)
+    assert page.evaluate("scrollY") > 0
+    assert page.evaluate("fired") == ["pointerdown button", "pointercancel button"]
+    if kept:
+        phone.select((3, 11), (11, 13))
+        assert phone.button_is_at_the_end
+        phone.tap(phone.button)
+        assert phone.form == ["3", "11", "gamma\n\ndelta epsilon", "gamma", "delta epsilon"]
+    else:
+        page.evaluate("getSelection().removeAllRanges()")
+        phone.settle()
+        assert phone.button is None
+
+
+@pytest.mark.parametrize("kept", [True, False], ids=["reselected", "cleared"])
+def test_a_press_that_slides_off_the_button_does_not_pin_it(reader, kept):
+    reader.select((3, 6), (3, 10))
+    reader.drag(reader.button, reader.point(17, 2))
+    assert reader.form is None
+    if kept:
+        # The keyboard selects with no pointer event.
+        reader.select((17, 0), (17, 3))
+        assert reader.button_is_at_the_end
+        reader.click(reader.button)
+        assert reader.form == ["17", "17", "eta", "", ""]
+    else:
+        reader.page.evaluate("getSelection().removeAllRanges()")
+        reader.settle()
+        assert reader.button is None
+
+
+def test_a_right_click_on_the_button_does_not_pin_it(reader):
+    """It is released on the button, and no click follows."""
+    reader.select((3, 6), (3, 10))
+    reader.mouse("Pressed", reader.button, button="right")
+    reader.mouse("Released", reader.button, button="right")
+    reader.settle()
+    assert reader.form is None
+    reader.select((17, 0), (17, 3))
+    assert reader.button_is_at_the_end
+    reader.click(reader.button)
+    assert reader.form == ["17", "17", "eta", "", ""]
+
+
+@pytest.mark.parametrize("finger", [False, True], ids=["mouse", "finger"])
+def test_the_button_stays_under_the_press(site, doc, page, finger):  # noqa: F811
+    """Its place follows the window, and neither end of a press may move it."""
+    (doc / "doc.md").write_text(DOC + "\nmore\n" * 200)
+    reader = Reader(page, site, phone=finger)
+    page.evaluate("getSelection().selectAllChildren(document.getElementById('source'))")
+    reader.settle()
+    page.evaluate("scrollBy({top: 200, behavior: 'instant'})")
+    (reader.tap if finger else reader.click)(reader.button)
+    assert reader.form
 
 
 @pytest.mark.parametrize("backwards", [False, True])

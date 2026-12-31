@@ -551,6 +551,7 @@ doc-review/
 │   ├── nav_logic.js   # Navigation, key mapping and fullscreen decisions,
 │   │                  # kept pure so they can be tested without a browser
 │   ├── contents_pane.js # Hides the Contents pane and remembers it
+│   ├── comment_button.js # The Comment button at the end of a selection
 │   ├── comment_card.js # Markup of a comment and of the detached section
 │   ├── comment_pane.js # The list of comments in the Comments pane
 │   ├── comment_send.js # Posts the comment forms without a page load
@@ -575,6 +576,7 @@ doc-review/
 ├── test_tree_collapse.js # File-tree collapse tests (node)
 ├── test_mermaid_init.js # Mermaid rendering tests (node)
 ├── test_quote_mark.js # Selection-anchor tests (node)
+├── test_comment_button_browser.py # Commenting with a mouse and a finger (Chromium)
 ├── test_comment_card.js # Comment and detached-section markup tests (node)
 ├── test_comment_pane.js # The list in the Comments pane (node)
 ├── test_pane_browser.py # The pane and the highlights, each leading to the other (Chromium)

@@ -47,24 +47,33 @@
         }
 
         function update() {
-            // A press clears the selection before its click arrives, so what was
-            // selected is kept until then.
-            if (pressed) return;
-            parts = dragging ? [] : partsOf(win.getSelection());
+            var now = dragging ? [] : partsOf(win.getSelection());
+            // A press can clear the selection before its click arrives, so what was
+            // selected is kept until then.  A new selection always replaces it: not
+            // every press that no click follows can be told from one that has a click.
+            if (pressed && !now.length) return;
+            parts = now;
             button.hidden = !parts.length;
             if (parts.length) place(button, parts[parts.length - 1].end, win);
+        }
+
+        // The button must not move while it is pressed, or the click misses it.
+        function updateUnlessPressed() {
+            if (!pressed) update();
         }
 
         doc.addEventListener("selectionchange", update);
         doc.addEventListener("pointerdown", function (e) {
             pressed = e.target === button;
             dragging = !pressed && e.pointerType === "mouse" && e.button === 0;
-            update();
+            updateUnlessPressed();
         });
         ["pointerup", "pointercancel"].forEach(function (type) {
-            doc.addEventListener(type, function () {
+            doc.addEventListener(type, function (e) {
                 dragging = false;
-                update();
+                // No click follows a scroll, or a release somewhere else.
+                if (type === "pointercancel" || e.target !== button) pressed = false;
+                updateUnlessPressed();
             });
         });
         button.addEventListener("click", function () {
